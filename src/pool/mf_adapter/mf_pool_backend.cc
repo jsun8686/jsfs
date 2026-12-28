@@ -2,14 +2,18 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+
+#include "device_wheel.h"
 
 namespace jsfs::pool {
 
@@ -23,6 +27,8 @@ constexpr uint64_t kHeaderPage = 0;
 constexpr uint64_t kRankMetaPage = 0x1000;
 constexpr uint64_t kRankMetaStride = 16;
 constexpr uint64_t kStatusBase = 0x2000;
+constexpr uint64_t kStatusStride = 0x2000;
+constexpr uint64_t kDescDelta = 0x1000;
 constexpr uint64_t kHostGvaBase = 0x280000000000ull;
 constexpr uint64_t kDeviceGvaBase = 0x100000000000ull;
 constexpr size_t kFingerprintCacheLimit = 64;
@@ -77,7 +83,12 @@ public:
                         uint32_t* failed_index) override
     {
         for (uint32_t i = 0; i < count; ++i) {
-            std::memcpy(segments[i].dst, segments[i].src, static_cast<size_t>(segments[i].size));
+            if (segments[i].is_zero) {
+                std::memset(segments[i].dst, 0, static_cast<size_t>(segments[i].size));
+            } else {
+                std::memcpy(segments[i].dst, segments[i].src,
+                            static_cast<size_t>(segments[i].size));
+            }
         }
         if (failed_index != nullptr) {
             *failed_index = 0;
@@ -115,6 +126,7 @@ struct MfPoolBackend::Impl {
     uint64_t host_file_base = 0;
     uint64_t device_file_base = 0;
     bool joined = false;
+    bool device_mode = false;
 
     std::mutex mutex;
     std::shared_ptr<IRoundExecutor> executor = std::make_shared<HostRoundExecutor>();
@@ -122,6 +134,7 @@ struct MfPoolBackend::Impl {
     uint64_t inflight = 0;
     uint64_t next_ticket_slot = 0;
     uint64_t last_batch_id = 0;
+    std::unique_ptr<DeviceWheel> wheel;
 
     struct FpEntry {
         std::vector<RoundSegment> plan;
@@ -131,7 +144,8 @@ struct MfPoolBackend::Impl {
 
     char* StatusPage() noexcept
     {
-        return static_cast<char*>(map) + kStatusBase + static_cast<uint64_t>(rank) * kPageSize;
+        return static_cast<char*>(map) + kStatusBase +
+               static_cast<uint64_t>(rank) * kStatusStride;
     }
 
     void StoreTicket(uint64_t slot, const BatchTicket& ticket)
@@ -153,7 +167,7 @@ struct MfPoolBackend::Impl {
     BatchTicket LoadTicket(uint64_t slot) const
     {
         const char* page = static_cast<const char*>(map) + kStatusBase +
-                           static_cast<uint64_t>(rank) * kPageSize;
+                           static_cast<uint64_t>(rank) * kStatusStride;
         const uint64_t base = 0x10 + slot * FileTicket::kSize;
         BatchTicket ticket;
         ticket.batch_id = GetU64(page, base + FileTicket::kOfsId);
@@ -218,6 +232,35 @@ struct MfPoolBackend::Impl {
         const uint64_t band_base = ep.device ? device_file_base : host_file_base;
         const uint64_t slot = ep.device ? max_hbm : max_dram;
         return band_base + static_cast<uint64_t>(ep.rank) * slot + ep.offset;
+    }
+
+    uint64_t EndpointGva(const Endpoint& ep) const noexcept
+    {
+        const uint64_t base = ep.device ? kDeviceGvaBase : kHostGvaBase;
+        const uint64_t slot = ep.device ? max_hbm : max_dram;
+        return base + static_cast<uint64_t>(ep.rank) * slot + ep.offset;
+    }
+
+    Status ResolvePtr(const Endpoint& ep, uint64_t size, uint64_t gva, void** out)
+    {
+        if (ep.device && device_mode) {
+            if (wheel == nullptr) {
+                return Status::Error(Code::Enodev, "device wheel missing");
+            }
+            if (ep.rank != rank) {
+                return Status::Error(Code::Einval, "device gva not in local arena");
+            }
+            return wheel->ArenaPtr(Gva::From(gva), out);
+        }
+        if (ep.offset + size > SlotSize(ep)) {
+            return Status::Error(Code::Einval, "range exceeds slot");
+        }
+        const uint64_t file_offset = FileOffset(ep);
+        if (!device_mode && file_offset + size > map_size) {
+            return Status::Error(Code::Einval, "range exceeds mapping");
+        }
+        *out = static_cast<char*>(map) + file_offset;
+        return Status::Ok();
     }
 };
 
@@ -294,18 +337,34 @@ Status MfPoolBackend::Join(const PoolConfig& config)
         return Status::Error(Code::Eio, "open pool file failed: " + impl_->path);
     }
 
-    const uint64_t status_end = kStatusBase + static_cast<uint64_t>(impl_->world) * kPageSize;
+    const uint64_t status_end = kStatusBase + static_cast<uint64_t>(impl_->world) * kStatusStride;
     impl_->host_file_base = AlignUp(status_end, k2M);
     impl_->device_file_base =
         impl_->host_file_base + static_cast<uint64_t>(impl_->world) * impl_->max_dram;
-    impl_->map_size =
-        static_cast<size_t>(impl_->device_file_base +
-                            static_cast<uint64_t>(impl_->world) * impl_->max_hbm);
 
-    if (::ftruncate(impl_->fd, static_cast<off_t>(impl_->map_size)) != 0) {
+    const char* wheel_env = std::getenv("JSFS_MF_DEVICE");
+    impl_->device_mode =
+        wheel_env != nullptr && wheel_env[0] != '\0' && std::strcmp(wheel_env, "0") != 0;
+
+    if (impl_->device_mode) {
+        impl_->map_size = static_cast<size_t>(impl_->device_file_base);
+    } else {
+        impl_->map_size = static_cast<size_t>(impl_->device_file_base +
+                                              static_cast<uint64_t>(impl_->world) * impl_->max_hbm);
+    }
+
+    struct stat file_stat = {};
+    if (::fstat(impl_->fd, &file_stat) != 0) {
         ::close(impl_->fd);
         impl_->fd = -1;
-        return Status::Error(Code::Eio, "ftruncate pool file failed");
+        return Status::Error(Code::Eio, "fstat pool file failed");
+    }
+    if (static_cast<uint64_t>(file_stat.st_size) < impl_->map_size) {
+        if (::ftruncate(impl_->fd, static_cast<off_t>(impl_->map_size)) != 0) {
+            ::close(impl_->fd);
+            impl_->fd = -1;
+            return Status::Error(Code::Eio, "ftruncate pool file failed");
+        }
     }
 
     void* map = ::mmap(nullptr, impl_->map_size, PROT_READ | PROT_WRITE, MAP_SHARED, impl_->fd, 0);
@@ -335,7 +394,7 @@ Status MfPoolBackend::Join(const PoolConfig& config)
                 ->store(0, std::memory_order_relaxed);
         }
         std::memset(static_cast<char*>(impl_->map) + kStatusBase, 0,
-                    static_cast<size_t>(static_cast<uint64_t>(impl_->world) * kPageSize));
+                    static_cast<size_t>(static_cast<uint64_t>(impl_->world) * kStatusStride));
         std::atomic_thread_fence(std::memory_order_seq_cst);
     } else {
         const uint32_t version = GetU32(header, 4);
@@ -355,6 +414,78 @@ Status MfPoolBackend::Join(const PoolConfig& config)
     }
 
     impl_->joined = true;
+
+    if (impl_->device_mode) {
+        WheelHostConfig wheel_config;
+        wheel_config.rank = impl_->rank;
+        wheel_config.world = impl_->world;
+        wheel_config.host_gva_base = kHostGvaBase;
+        wheel_config.slot_size = impl_->max_dram;
+        const char* device_id = std::getenv("JSFS_DEVICE_ID");
+        wheel_config.device_id =
+            device_id != nullptr && device_id[0] != '\0'
+                ? static_cast<int32_t>(std::strtol(device_id, nullptr, 0))
+                : static_cast<int32_t>(impl_->rank);
+        const char* fatbin = std::getenv("JSFS_MF_FATBIN");
+        if (fatbin != nullptr && fatbin[0] != '\0') {
+            wheel_config.fatbin = fatbin;
+        }
+        const char* rt_lib = std::getenv("JSFS_RT_LIB");
+        if (rt_lib != nullptr && rt_lib[0] != '\0') {
+            wheel_config.rt_lib = rt_lib;
+        }
+        const char* hcomm_lib = std::getenv("JSFS_HCOMM_LIB");
+        if (hcomm_lib != nullptr && hcomm_lib[0] != '\0') {
+            wheel_config.hcomm_lib = hcomm_lib;
+        }
+        const char* eid_conf = std::getenv("JSFS_EID_CONF");
+        if (eid_conf != nullptr && eid_conf[0] != '\0') {
+            wheel_config.eid_conf = eid_conf;
+        }
+        const char* block_dim = std::getenv("JSFS_MF_BLOCKDIM");
+        if (block_dim != nullptr && block_dim[0] != '\0') {
+            wheel_config.block_dim = static_cast<uint32_t>(std::strtoul(block_dim, nullptr, 0));
+        }
+        if (wheel_config.fatbin.empty()) {
+            impl_->joined = false;
+            ::munmap(impl_->map, impl_->map_size);
+            impl_->map = nullptr;
+            impl_->map_size = 0;
+            ::close(impl_->fd);
+            impl_->fd = -1;
+            return Status::Error(Code::Einval, "JSFS_MF_FATBIN required in device mode");
+        }
+        impl_->wheel = std::make_unique<DeviceWheel>();
+        Status s = impl_->wheel->Init(wheel_config);
+        if (s.IsError()) {
+            impl_->wheel.reset();
+            impl_->joined = false;
+            ::munmap(impl_->map, impl_->map_size);
+            impl_->map = nullptr;
+            impl_->map_size = 0;
+            ::close(impl_->fd);
+            impl_->fd = -1;
+            return Status::Error(Code::Enodev, "device wheel init failed: " + s.message());
+        }
+        const uint64_t own_slot_offset =
+            impl_->host_file_base + static_cast<uint64_t>(impl_->rank) * impl_->max_dram;
+        const uint64_t desc_area_offset = kStatusBase + kDescDelta;
+        s = impl_->wheel->AttachPool(impl_->map, own_slot_offset, impl_->max_dram,
+                                     desc_area_offset, kStatusStride);
+        if (s.IsError()) {
+            impl_->wheel->Shutdown();
+            impl_->wheel.reset();
+            impl_->joined = false;
+            ::munmap(impl_->map, impl_->map_size);
+            impl_->map = nullptr;
+            impl_->map_size = 0;
+            ::close(impl_->fd);
+            impl_->fd = -1;
+            return Status::Error(Code::Enodev, "device wheel attach failed: " + s.message());
+        }
+        impl_->executor = std::shared_ptr<IRoundExecutor>(impl_->wheel.get(), [](DeviceWheel*) {});
+    }
+
     return Status::Ok();
 }
 
@@ -395,6 +526,13 @@ Status MfPoolBackend::Allocate(uint64_t size_2m_aligned, Media media, GvaInfo* o
     out->gva = Gva::From(base + static_cast<uint64_t>(impl_->rank) * slot + offset);
     out->owner_rank = impl_->rank;
     out->size = size_2m_aligned;
+
+    if (device && impl_->device_mode && impl_->wheel != nullptr) {
+        Status s = impl_->wheel->ArenaAlloc(out->gva.Value(), size_2m_aligned);
+        if (s.IsError()) {
+            return s;
+        }
+    }
     return Status::Ok();
 }
 
@@ -413,6 +551,12 @@ Status MfPoolBackend::GvaToLocalPtr(Gva gva, LocalView* out)
     }
     if (ep.rank != impl_->rank) {
         return Status::Error(Code::Einval, "gva not in local slot");
+    }
+    if (ep.device && impl_->device_mode) {
+        if (impl_->wheel == nullptr) {
+            return Status::Error(Code::Enodev, "device wheel missing");
+        }
+        return impl_->wheel->ArenaPtr(gva, &out->ptr);
     }
     out->ptr = static_cast<char*>(impl_->map) + impl_->FileOffset(ep);
     out->rank = ep.rank;
@@ -499,6 +643,27 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
                 return Status::Error(Code::Einval,
                                      "segment " + std::to_string(i) + ": zero size");
             }
+            const uint64_t size = batch.data_sizes[i];
+            plan[i].size = size;
+            plan[i].seg_index = i;
+            plan[i].src_gva = batch.sources[i];
+            plan[i].dst_gva = batch.destinations[i];
+            if (batch.sources[i] == 0) {
+                plan[i].is_zero = true;
+                Impl::Endpoint dst_ep;
+                Status s = impl_->Decode(Gva::From(batch.destinations[i]), &dst_ep);
+                if (s.IsError()) {
+                    return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
+                                                        s.message());
+                }
+                s = impl_->ResolvePtr(dst_ep, size, plan[i].dst_gva, &plan[i].dst);
+                if (s.IsError()) {
+                    return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
+                                                        s.message());
+                }
+                continue;
+            }
+            plan[i].is_zero = false;
             Impl::Endpoint src_ep;
             Impl::Endpoint dst_ep;
             Status s = impl_->Decode(Gva::From(batch.sources[i]), &src_ep);
@@ -511,16 +676,16 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
                 return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
                                                     s.message());
             }
-            const uint64_t size = batch.data_sizes[i];
-            if (src_ep.offset + size > impl_->SlotSize(src_ep) ||
-                dst_ep.offset + size > impl_->SlotSize(dst_ep)) {
-                return Status::Error(Code::Einval,
-                                     "segment " + std::to_string(i) + ": range exceeds slot");
+            s = impl_->ResolvePtr(src_ep, size, plan[i].src_gva, &plan[i].src);
+            if (s.IsError()) {
+                return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
+                                                    s.message());
             }
-            plan[i].src = static_cast<char*>(impl_->map) + impl_->FileOffset(src_ep);
-            plan[i].dst = static_cast<char*>(impl_->map) + impl_->FileOffset(dst_ep);
-            plan[i].size = size;
-            plan[i].seg_index = i;
+            s = impl_->ResolvePtr(dst_ep, size, plan[i].dst_gva, &plan[i].dst);
+            if (s.IsError()) {
+                return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
+                                                    s.message());
+            }
         }
         impl_->fingerprints.erase(hash3);
         if (impl_->fingerprints.size() >= kFingerprintCacheLimit) {
@@ -599,6 +764,11 @@ Status MfPoolBackend::Shutdown()
     if (!impl_->joined) {
         return Status::Error(Code::Einval, "not joined");
     }
+    if (impl_->wheel != nullptr) {
+        impl_->wheel->Shutdown();
+        impl_->wheel.reset();
+    }
+    impl_->executor = std::make_shared<HostRoundExecutor>();
     if (impl_->map != nullptr) {
         ::munmap(impl_->map, impl_->map_size);
     }
@@ -609,6 +779,7 @@ Status MfPoolBackend::Shutdown()
     }
     impl_->fd = -1;
     impl_->joined = false;
+    impl_->device_mode = false;
     return Status::Ok();
 }
 

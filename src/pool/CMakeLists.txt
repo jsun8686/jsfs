@@ -11,7 +11,3 @@ add_library(jsfs_pool STATIC
   src/pool_registry.cc
 )
 target_link_libraries(jsfs_pool PUBLIC jsfs_pool_api jsfs_pool_shm jsfs_pool_mf)
-
-if(JSFS_WITH_MF)
-  target_compile_definitions(jsfs_pool PRIVATE JSFS_WITH_MF=1)
-endif()

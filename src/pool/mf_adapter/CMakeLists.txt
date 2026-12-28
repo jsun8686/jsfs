@@ -2,7 +2,31 @@ cmake_minimum_required(VERSION 3.20)
 
 add_library(jsfs_pool_mf STATIC
   mf_pool_backend.cc
+  device/hcomm_loader.cc
+  device/device_wheel.cc
 )
 
-target_include_directories(jsfs_pool_mf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(jsfs_pool_mf PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/device
+)
 target_link_libraries(jsfs_pool_mf PUBLIC jsfs_pool_api)
+
+if(JSFS_WITH_MF AND DEFINED ENV{ASCEND_HOME_PATH})
+  set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
+  set(ASCCOMM_INC "${CANN_ROOT}/asc/include/comm_api/aicore")
+  set(ASCENDC_CMAKE "${CANN_ROOT}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+  if(EXISTS ${ASCENDC_CMAKE} AND EXISTS "${ASCCOMM_INC}/asccomm/asccomm.h")
+    include(${ASCENDC_CMAKE})
+    ascendc_fatbin_library(mf_kernel
+      ${CMAKE_CURRENT_SOURCE_DIR}/kernels/mf_batch_simt.cpp
+    )
+    if(COMMAND ascendc_include_directories)
+      ascendc_include_directories(mf_kernel PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels
+      )
+    endif()
+  else()
+    message(STATUS "CANN toolchain or asccomm headers not found, mf_batch_simt kernel not built")
+  endif()
+endif()

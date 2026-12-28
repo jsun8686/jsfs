@@ -15,6 +15,14 @@ target_include_directories(test_mf_pool PRIVATE
 target_link_libraries(test_mf_pool PRIVATE jsfs_common jsfs_pool)
 add_test(NAME jsfs.mf_pool COMMAND test_mf_pool)
 
+add_executable(test_mf_device unit/test_mf_device.cc)
+target_include_directories(test_mf_device PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/support
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/pool/mf_adapter
+)
+target_link_libraries(test_mf_device PRIVATE jsfs_common jsfs_pool)
+add_test(NAME jsfs.mf_device COMMAND test_mf_device)
+
 add_executable(test_cabi unit/test_cabi.cc)
 target_include_directories(test_cabi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
 target_link_libraries(test_cabi PRIVATE jsfs_client jsfs_meta jsfs_pool)

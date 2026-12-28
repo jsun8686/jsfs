@@ -590,8 +590,10 @@ public:
 
 **双轮部署形态**：
 
-- host 轮（当前交付）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK 无控制面 bootstrap：读池文件头发现参数（world/dram/hbm），rank 经 `JSFS_RANK` 环境变量指定（默认 1），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）；M5 后由 store_service 替换。
-- 设备轮（真机）：池文件保留为 bootstrap 元数据宿主（Join 参数校验复用）；内存本体分布式化——每 rank 的 host DRAM 段与 NPU HBM 段各自 `HcommMemReg/Export`，对端 `HcommMemImport` 导入后按 GVA 统一编址路由；批量递交经 AIV kernel URMA 单边 read/write（dsa 形状：分轮 + batch_commit + 边界 CQE），状态页仍驻留各 rank host 段。建链不做 TCP 握手（简化自 dsa_rmt）：EID 经配置文件解析（思路同 `eid_resolver`），通道为每 rank 独立 endpoint/Jetty。
+- host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK 无控制面 bootstrap：读池文件头发现参数（world/dram/hbm），rank 经 `JSFS_RANK` 环境变量指定（默认 1），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）；M5 后由 store_service 替换。
+- 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，每行 32 hex、按 rank 序，思路同 dsa_rmt 的 eid_resolver）。通道为 pair 双通道模型：rank 对 (i,j)，低序侧 CLIENT 高序侧 SERVER，端口/命名按对称公式推导；URMA 读写均由 client 侧句柄单边递交（read_nbi 拉远端 / write_nbi 推远端）。own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达；远端段经 AIV kernel（`mf_batch_copy`：1024-lane 分轮、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}）。
+- 设备轮配置项（环境变量）：`JSFS_MF_FATBIN`（fatbin 路径，必填）、`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`（默认 libascendcl.so / libhcomm.so）、`JSFS_DEVICE_ID`（默认取 rank）、`JSFS_MF_BLOCKDIM`（默认 8）、`JSFS_MF_LINK_TIMEOUT_MS`（默认 60000）。
+- 编译矩阵：设备轮 host 代码零 CANN 头依赖（全 dlsym），默认参与编译，无卡环境仅 dlopen 失败返回 ENODEV；`JSFS_WITH_MF=ON` 且存在 `ASCEND_HOME_PATH`（含 asccomm 头）时额外经 ascendc_fatbin_library 编译 kernel。
 
 **`control/include/control_store.h` / `control/include/cluster.h` / `control/include/lock.h`**：
 

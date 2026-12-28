@@ -8,18 +8,6 @@
 
 namespace jsfs::client {
 
-namespace {
-
-void FillZero(Session* session, uint64_t dva, uint64_t len)
-{
-    pool::LocalView view;
-    if (session->backend()->GvaToLocalPtr(Gva::From(dva), &view).IsOk()) {
-        std::memset(view.ptr, 0, static_cast<size_t>(len));
-    }
-}
-
-}  // namespace
-
 Status SubmitBatch(File* file, const jsfs_io_seg_t* segs, uint32_t count, void* stream)
 {
     if (file == nullptr || (count > 0 && segs == nullptr)) {
@@ -87,7 +75,9 @@ Status SubmitBatch(File* file, const jsfs_io_seg_t* segs, uint32_t count, void* 
                     continue;
                 }
                 if (p.is_zero) {
-                    FillZero(session, seg.local_dva + (lo - seg_begin), hi - lo);
+                    sources.push_back(0);
+                    destinations.push_back(seg.local_dva + (lo - seg_begin));
+                    sizes.push_back(hi - lo);
                 } else {
                     sources.push_back(p.pool_gva.Value() + (lo - p.file_off));
                     destinations.push_back(seg.local_dva + (lo - seg_begin));

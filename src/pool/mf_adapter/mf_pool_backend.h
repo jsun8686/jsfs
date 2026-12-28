@@ -40,6 +40,9 @@ struct RoundSegment {
     void* dst = nullptr;
     uint64_t size = 0;
     uint32_t seg_index = 0;
+    uint64_t src_gva = 0;
+    uint64_t dst_gva = 0;
+    bool is_zero = false;
 };
 
 class IRoundExecutor {
