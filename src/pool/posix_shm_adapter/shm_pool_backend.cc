@@ -66,7 +66,7 @@ Status ShmPoolBackend::Join(const PoolConfig& config)
     max_hbm_ = config.max_hbm_size;
 
     char name[80];
-    std::snprintf(name, sizeof(name), "jsfs_pool_%016llx", static_cast<unsigned long long>(fsid_));
+    std::snprintf(name, sizeof(name), "jsfs_shm_%016llx", static_cast<unsigned long long>(fsid_));
     const std::string dir = config.data_dir.empty() ? std::string("/dev/shm") : config.data_dir;
     path_ = dir + "/" + name;
 

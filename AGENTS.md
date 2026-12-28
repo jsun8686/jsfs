@@ -8,23 +8,25 @@ GVA 统一编址共享内存文件系统。设计文档：`docs/design_jsfs.md`�
 wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure"
 ```
 
-- `JSFS_WITH_MF=OFF`（默认）：全链路跑 `posix_shm_adapter`，零 libfuse/libmf_smem 依赖
-- `JSFS_WITH_NPU=OFF`（默认）：M4 后启用
-- 构建目录：`build/`；单测二进制：`build/tests/unit/test_*`
+- 默认全链路（mkfs/daemon/SDK）走 `mf_adapter` host 轮（自研轻量池，零外部依赖）
+- `JSFS_WITH_MF=ON`：额外编译 AIV 设备轮（CANN 环境，真机）
+- `posix_shm_adapter` 仅作单测回归参照（池文件名 `jsfs_shm_<fsid>`）
+- SDK mock bootstrap：`JSFS_RANK`（默认 1）、`JSFS_DATA_DIR`（默认 /dev/shm）
+- 构建目录：`build/`；单测二进制：`build/tests/test_*`
 
 ## 结构
 
 ```
-include/jsfs.h          唯一对外 C 头（M3）
+include/jsfs.h          唯一对外 C 头（M4 就位：10 函数 + 错误码）
 src/common              Gva/Status/layout_codec/log
 src/pool                pool_backend.h/pool_registry.h（内部适配接口）
-  ├ posix_shm_adapter   /dev/shm 模拟池（开发/CI 回归参照）
+  ├ posix_shm_adapter   /dev/shm 模拟池（单测回归参照）
   └ mf_adapter          自研轻量池：GVA 双带 + 批量段表引擎（host 轮默认编译；AIV 设备轮 JSFS_WITH_MF=ON）
 src/meta                池内权威元数据（M2）
 src/control             自研控制面（M5）
 src/daemon              FUSE daemon（M3）
-src/client              SDK（M4）
-tests/unit              单测（posix_shm_adapter）
+src/client              SDK：cabi/fs_client/plan_builder/npu_io/stream_mgr（M4）
+tests/unit              单测；tests/integration FUSE/SDK 互操作测试
 ```
 
 ## 约定

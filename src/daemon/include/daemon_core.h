@@ -22,7 +22,7 @@ struct DaemonConfig {
     uint32_t rank_id = 0;
     uint64_t max_dram_size = 512ull * 1024 * 1024;
     uint64_t max_hbm_size = 0;
-    std::string backend_name = "posix_shm";
+    std::string backend_name = "mf";
     std::string data_dir = "/dev/shm";
     uint64_t ttl_ms = 1000;
     uint64_t negative_ttl_ms = 250;

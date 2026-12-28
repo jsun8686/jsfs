@@ -230,6 +230,37 @@ MfPoolBackend::~MfPoolBackend()
     }
 }
 
+Status MfPoolBackend::Inspect(const PoolConfig& hint, PoolConfig* out)
+{
+    if (out == nullptr) {
+        return Status::Error(Code::Einval, "invalid args");
+    }
+    char name[80];
+    std::snprintf(name, sizeof(name), "jsfs_pool_%016llx",
+                  static_cast<unsigned long long>(hint.fsid));
+    const std::string dir = hint.data_dir.empty() ? std::string("/dev/shm") : hint.data_dir;
+    const std::string path = dir + "/" + name;
+
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return Status::Error(Code::Enoent, "pool file not found: " + path);
+    }
+    char header[kPageSize] = {};
+    const ssize_t n = ::read(fd, header, sizeof(header));
+    ::close(fd);
+    if (n != static_cast<ssize_t>(sizeof(header))) {
+        return Status::Error(Code::Eio, "pool header read failed");
+    }
+    if (GetU32(header, 0) != kMagic || GetU64(header, 8) != hint.fsid) {
+        return Status::Error(Code::Einval, "not an mf pool file: " + path);
+    }
+    *out = hint;
+    out->world_size = GetU32(header, 16);
+    out->max_dram_size = GetU64(header, 24);
+    out->max_hbm_size = GetU64(header, 32);
+    return Status::Ok();
+}
+
 Status MfPoolBackend::Join(const PoolConfig& config)
 {
     if (impl_->joined) {

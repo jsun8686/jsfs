@@ -243,12 +243,12 @@ jsfs/
 **依赖方向（单向，CI 校验）**：
 
 ```
-client ─┬─> meta ──> pool(内部适配接口) ──> mf_adapter ──> libmf_smem
-daemon ─┤                └─────> posix_shm_adapter ──> POSIX shm
+client ─┬─> meta ──> pool(内部适配接口) ─┬─> mf_adapter ──> host 轮（memcpy）/ AIV 设备轮（libascendcl+libhcomm）
+daemon ─┤                               └─────> posix_shm_adapter ──> POSIX shm（单测回归参照）
 control ┘                     common（横切，无业务依赖）
 ```
 
-**CMake targets**：`jsfs_common / jsfs_pool / jsfs_pool_mf / jsfs_pool_shm / jsfs_meta / jsfs_control / jsfs_daemon(bin) / jsfs_client / jsfs_tools`；`python/` 与 `examples/aicore_operator` 为可选目标。`JSFS_WITH_MF=OFF` 时全链路跑 posix_shm_adapter。
+**CMake targets**：`jsfs_common / jsfs_pool / jsfs_pool_mf / jsfs_pool_shm / jsfs_meta / jsfs_control / jsfs_daemon(bin) / jsfs_client / jsfs_tools`；`python/` 与 `examples/aicore_operator` 为可选目标。默认全链路（mkfs/daemon/SDK）跑 mf_adapter host 轮；`JSFS_WITH_MF=ON` 额外编译 AIV 设备轮（CANN 环境）。
 
 ### 3.3 核心决策记录
 
@@ -477,7 +477,7 @@ int32_t jsfs_unlock(jsfs_lock_t *lock);
 | jsfs_config_t | store_url | 控制面 bootstrap 地址；空串走默认发现 |
 | jsfs_config_t | fsid | 文件系统实例标识 |
 | jsfs_open_options_t | struct_size / abi_version / flags | 会话级选项，预留扩展 |
-| jsfs_io_seg_t | file_offset / local_dva / size | 文件逻辑偏移、用户 HBM buffer 地址、本段字节数 |
+| jsfs_io_seg_t | file_offset / local_dva / size | 文件逻辑偏移、用户 HBM buffer 地址、本段字节数；local_dva 为池 device 带 GVA——mock 形态由 SDK 内部 arena（`jsfs_init` 分配 64MiB）提供，真机形态为用户 HBM 段注册后获得的 GVA |
 | jsfs_io_seg_t | is_write | 0 读 / 1 写；写段必须落在已 prepare 窗口 |
 | jsfs_io_seg_t | flags | 段级属性（预留） |
 | jsfs_io_batch_t | segs / count / flags | host 段数组、段数、批量属性（预留）；库内映射为底座四组数组递交 |
@@ -509,6 +509,7 @@ int32_t jsfs_unlock(jsfs_lock_t *lock);
 | JSFS_EEXISTS | create 目标已存在 | 返回调用方；不重试 |
 | JSFS_ENODEV | NPU/驱动/池 op 不支持 | 部署预检；不自动静默回退 |
 | JSFS_EBUSY | 会话/锁冲突 | 退避后重试 |
+| JSFS_ENOSYS | API 未实现（M4 阶段 lock/unlock） | 调用方降级处理 |
 
 #### 4.2.2 Python API（python/jsfs，与 C ABI 一一对应）
 
@@ -586,6 +587,11 @@ public:
 - **状态页**：池内 per-rank 4KiB 页，记录最近 32 张批量工单（段完成/失败计数、轮次、错误段定位、完成时间戳），submit 与完成解耦，SDK 轮询查询；
 - **指纹短路**：段表指纹（源/目的/尺寸哈希）+ 池代次绑定，重复递交跳过校验与映射重建；
 - **双轮**：host 轮（memcpy，任意 rank 直达，WSL/CI 可验）与设备轮（AIV kernel 单边递交，`JSFS_WITH_MF=ON`）；两轮共用引擎语义与状态页协议，测试用例集同构。
+
+**双轮部署形态**：
+
+- host 轮（当前交付）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK 无控制面 bootstrap：读池文件头发现参数（world/dram/hbm），rank 经 `JSFS_RANK` 环境变量指定（默认 1），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）；M5 后由 store_service 替换。
+- 设备轮（真机）：池文件保留为 bootstrap 元数据宿主（Join 参数校验复用）；内存本体分布式化——每 rank 的 host DRAM 段与 NPU HBM 段各自 `HcommMemReg/Export`，对端 `HcommMemImport` 导入后按 GVA 统一编址路由；批量递交经 AIV kernel URMA 单边 read/write（dsa 形状：分轮 + batch_commit + 边界 CQE），状态页仍驻留各 rank host 段。建链不做 TCP 握手（简化自 dsa_rmt）：EID 经配置文件解析（思路同 `eid_resolver`），通道为每 rank 独立 endpoint/Jetty。
 
 **`control/include/control_store.h` / `control/include/cluster.h` / `control/include/lock.h`**：
 

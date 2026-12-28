@@ -31,6 +31,7 @@ int main(int argc, char** argv)
     uint64_t dram = 512ull * 1024 * 1024;
     uint64_t hbm = 0;
     const char* data_dir = "/dev/shm";
+    const char* backend_name = "mf";
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--fsid") == 0) {
             if (!ParseUint64(argv[i + 1], &fsid)) {
@@ -50,14 +51,18 @@ int main(int argc, char** argv)
             }
         } else if (std::strcmp(argv[i], "--dir") == 0) {
             data_dir = argv[i + 1];
+        } else if (std::strcmp(argv[i], "--backend") == 0) {
+            backend_name = argv[i + 1];
         }
     }
     if (fsid == 0) {
-        std::fprintf(stderr, "usage: mkfs --fsid <id> [--world N] [--dram bytes] [--hbm bytes] [--dir path]\n");
+        std::fprintf(stderr,
+                     "usage: mkfs --fsid <id> [--world N] [--dram bytes] [--hbm bytes] "
+                     "[--dir path] [--backend name]\n");
         return 2;
     }
 
-    auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend = jsfs::pool::CreatePoolBackend(backend_name);
     if (backend == nullptr) {
         std::fprintf(stderr, "mkfs: pool backend unavailable\n");
         return 1;
@@ -66,6 +71,10 @@ int main(int argc, char** argv)
     std::snprintf(pool_path, sizeof(pool_path), "%s/jsfs_pool_%016llx", data_dir,
                   static_cast<unsigned long long>(fsid));
     ::unlink(pool_path);
+    char shm_path[256];
+    std::snprintf(shm_path, sizeof(shm_path), "%s/jsfs_shm_%016llx", data_dir,
+                  static_cast<unsigned long long>(fsid));
+    ::unlink(shm_path);
     char locator_path[256];
     std::snprintf(locator_path, sizeof(locator_path), "%s/jsfs_loc_%016llx", data_dir,
                   static_cast<unsigned long long>(fsid));
