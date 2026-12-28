@@ -33,7 +33,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 | --- | --- | --- |
 | 文件语义 | 普通文件/目录/符号链接、统一路径命名空间、多节点共享 | 硬链接、mmap、POSIX flock/fcntl 锁、ACL、配额 |
 | 元数据 | 池内 Superblock/MetaBlock/目录页/extent 表/slice 分配器/quarantine | 中心元数据服务（MDS）、journal、分片迁移 |
-| 数据面 | NPU 直驱（device batch copy，v3 优先）、Host FUSE 回退 | Host 侧 USRBIO shm ring、数据副本/纠删 |
+| 数据面 | NPU 直驱（统一设备批量拷贝接口）、Host FUSE 回退 | Host 侧 USRBIO shm ring、数据副本/纠删 |
 | 池 | 单 ralloc 池（HOST 窗 + 可选 DEVICE 窗），`IPoolBackend` 抽象 | 多池协同、池级持久化、NVMe 分层（后续版本） |
 | 控制面 | 自研 store_service（KV+lease）、集群成员/leader、咨询式分布式锁、失效 hint mesh | 强一致分布式文件锁、租户隔离 |
 | 可靠性 | 块 CRC + superblock A/B + 重挂载修复扫描；valid bitmap 兼作数据崩溃标记 | 掉电持久化（池为易失介质，由上层负责） |
@@ -45,14 +45,14 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 2. **控制面自定义、数据面借底座**：文件系统语义（目录树、锁、成员、失效）由 JSFS 自研协议实现，不复用 ralloc 内部控制协议；数据搬运完全交由池的 copy 引擎。
 3. **正确性不依赖可选组件**：控制面（锁/失效 hint）全部可降级，挂掉后系统靠 probe 验证照常工作。
 4. **解耦可测**：模块间只通过 SPI 接口交互；无 A3 硬件时整条元数据/daemon 链路跑在 `posix_shm_adapter` 上。
-5. **快路径零解释**：open 时把元数据"编译"成 HBM 描述符数组，稳态 submit 只入队。
+5. **快路径零解释**：open 时把元数据"编译"成平坦段表，稳态 submit 只组装递交。
 
 ### 1.4 术语与缩略词
 
 | 术语 | 含义 |
 | --- | --- |
 | GVA | Global Virtual Address，池统一编址；JSFS 中 inode_id 即元数据块 GVA（uint64 透传值） |
-| DVA | 设备侧地址（HBM）；描述符数组与用户 tensor 均以 DVA 表达 |
+| DVA | 设备侧地址（HBM）；用户 tensor buffer 地址（local_dva）以 DVA 表达 |
 | 单池 | JSFS 专用的一个 ralloc pool（固定 pool id），含 HOST 窗（DRAM）与可选 DEVICE 窗（HBM） |
 | slice | 一次 ralloc extend 获得的 2MiB 对齐大段；发起 daemon 独占其内子分配权 |
 | MetaBlock | 文件/目录的 4KiB 元数据块，其起始 GVA 即 inode_id |
@@ -66,7 +66,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 | fencing token | 锁的单调令牌，防旧持有者复活写入 |
 | bounce 缓冲 | FUSE 回退路径中已注册的 Host DRAM 中转缓冲 |
 | NEAR / FAR | ralloc 角色：NEAR 消费内存（daemon/训练进程），FAR 贡献内存 |
-| v3 合批 | memfabric `device_copy_batch_v3`：单 rank、单方向、单 mkey 的均匀批次 |
+| 平坦段表 | open 编译产物：按 chunk 排序的四组数组就绪形态（sources/destinations/data_sizes/batch_size） |
 
 ---
 
@@ -90,7 +90,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 
 | 场景 | 特征 | 关键设计 |
 | --- | --- | --- |
-| 训练样本加载 | 多节点读同一批文件，打开后布局稳定 | open 一次编译 extent plan 到 HBM；稳态 submit 零控制面；负缓存短 TTL |
+| 训练样本加载 | 多节点读同一批文件，打开后布局稳定 | open 一次编译 extent plan 为平坦段表；稳态 submit 零控制面；负缓存短 TTL |
 | checkpoint 写出 | 大文件顺序追加 | 顺序追加走 valid_length 快路径；一次 prepare/commit 覆盖多批 submit |
 | KVCache / 中间产物 | 高 churn 小文件 | 小文件内联 extent + 小目录内联目录项；slice 高水位预取 |
 | 通用 POSIX | cp/cat/ls 等 Host 应用 | FUSE 内核路径 + daemon 同步写；direct_io 挂载 |
@@ -104,7 +104,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 | FR-003 | 元数据操作全集 | create/mkdir/unlink/rmdir/rename/symlink/truncate/getattr/setattr/statfs |
 | FR-004 | GVA inode 标识 | inode_id = MetaBlock 起始 GVA；0/1 保留；root 使用格式化时分配的合法 GVA，经 superblock 获取 |
 | FR-005 | daemon 缓存 | dentry/negative/inode/目录页/extent plan 多级缓存 + probe 验证 + TTL + LRU |
-| FR-006 | NPU 打开注册 | open 完成：解析→校验→plan 编译→HBM 物化→会话登记 |
+| FR-006 | NPU 打开注册 | open 完成：解析→校验→plan 编译→段表就绪→会话登记 |
 | FR-007 | NPU 读 | 任意 offset/长度批量提交；跨 chunk/跨 rank 分段；空洞零段不发远端读 |
 | FR-008 | NPU 写两阶段 | prepare 预留布局后 submit 才放行写段；commit 发布 size/mtime/valid |
 | FR-009 | Host FUSE 回退 | read/write 经 bounce 缓冲与池 copy 完成；与 Native 元数据一致 |
@@ -131,7 +131,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 - ralloc 所有分配尺寸 2MiB 对齐（`SMEM_RALLOC_SIZE_ALIGNMENT`）；JSFS 数据 chunk 默认 2MiB，元数据槽 4KiB、页 16KiB 为池内子分配。
 - **GVA 禁止 CPU 解引用**（底座契约）：Host 访问池内存一律经由 `IPoolBackend::GvaToLocalPtr`（仅本地槽返回有效指针）或 copy 引擎。
 - 单进程只能加入一个 ralloc 池（底座现状）：JSFS 池即该进程唯一的池；训练进程的 tensor 分配与文件数据共享该池。
-- 设备批量拷贝使用五组 DVA 描述符数组（形状对齐 `smem_ralloc_device_copy_batch_v2/v3`），描述符生命周期必须覆盖异步执行与图回放周期。
+- 设备批量拷贝统一使用底座设备批量接口（形状对齐 `smem_ralloc_device_copy_batch`）：四组数组（sources/destinations/data_sizes/batch_size），传输方向由底座按段地址自动判定，读写段允许混合；单批段数受底座单次 kernel 启动段数上限约束，超限由 adapter 分批递交。
 - 应用契约：同一文件/目录同一时刻至多一个写操作者；违反契约的并发行为未定义（文档明示），可加咨询锁。
 
 ### 2.6 POSIX 子集
@@ -153,7 +153,7 @@ graph TB
             PY["训练/推理进程<br/>import jsfs / 链接 libjsfs_client"]
             POSIX["Host POSIX 应用"]
         end
-        SDK["client 模块<br/>C ABI + plan 编译 + v3 合批"]
+        SDK["client 模块<br/>C ABI + plan 编译 + 批量递交"]
         D["FUSE daemon<br/>inode_cache(validate-then-use) + fuse_ops + data_host"]
         CP["control 模块<br/>cluster + lock + mesh"]
         SS["store_service<br/>KV+lease（独立进程或与 leader 同进程）"]
@@ -166,7 +166,7 @@ graph TB
     end
 
     subgraph Base["memfabric ralloc（用户安装部署）"]
-        RA["smem_ralloc<br/>extend / copy / device_copy_batch_v2/v3"]
+        RA["smem_ralloc<br/>extend / copy / device_copy_batch"]
     end
 
     PY --> SDK --> PB2[IPoolBackend]
@@ -182,7 +182,7 @@ graph TB
 ```
 
 - **控制面 = host CPU**：元数据操作全部是 daemon/SDK 内 CPU 逻辑对池内块的直接读写，无 MDS、无元数据 RPC。
-- **数据面 = NPU 直驱**：训练进程经 `IPoolBackend::DeviceBatchCopy`（mf_adapter 转调 `smem_ralloc_device_copy_batch_v3`，不满足条件转 v2）提交五组 DVA 描述符，host 只入队，可图捕获。
+- **数据面 = NPU 直驱**：训练进程经 `IPoolBackend::DeviceBatchCopy`（mf_adapter 转调 `smem_ralloc_device_copy_batch`）提交四组数组，host 只入队，异步由 stream 表达。
 
 ### 3.2 分层设计与模块划分
 
@@ -258,7 +258,7 @@ control ┘                     common（横切，无业务依赖）
 | D3 | 缓存模式 | validate-then-use：使用前 probe 头部三要素；TTL 兜底；strict 模式=每次 probe |
 | D4 | 单池 | 固定 pool id；`create(maxDramSize, maxHbmSize)` 双窗；回避底座多池搁置问题 |
 | D5 | 元数据格式 | 定长、小端、显式保留字段；所有引用为 GVA；NPU 可直读解析（禁止序列化 C++ 对象内存布局） |
-| D6 | 池解耦 | `IPoolBackend` SPI + `DeviceBatchDesc`（五组 DVA 数组形状）+ mf/posix_shm 双 adapter；上层不见 mf 头 |
+| D6 | 池解耦 | `IPoolBackend` SPI + `DeviceBatchDesc`（与 `smem_ralloc_batch_copy_params_t` 同构的四组数组形状）+ mf/posix_shm 双 adapter；上层不见 mf 头 |
 | D7 | 控制面自研 | store_service（KV+lease）+ cluster（成员/leader）+ lock（fencing）+ mesh（失效 hint，best-effort）；正确性链路不经过它们 |
 | D8 | 写协议与崩溃一致性 | prepare→submit→commit 两阶段；无 journal：块内 sequence+CRC、superblock A/B、valid bitmap 兼作数据崩溃标记、重挂载修复扫描 |
 | D9 | inode 地址策略 | inode_id = MetaBlock GVA；V1 inode GVA 永久 quarantine 不复用；数据块安全等待后可复用 |
@@ -279,8 +279,8 @@ control ┘                     common（横切，无业务依赖）
 | --- | --- | --- | --- |
 | lookup/getattr/readdir | daemon 缓存 probe / 未命中读池内目录页 | 无 | probe 必发生；整页读取仅未命中 |
 | create/unlink/rename | daemon 直接改池内块（extent 表/目录页/分配器）+ 失效 hint | 无 | 是 |
-| jsfs_open | 解析+校验+plan 编译+HBM 物化+会话登记 | 计划预置 | 是（仅一次） |
-| jsfs_submit（读） | 无 | v3/v2 批次直读远端 GVA | 否（probe 由 refresh/周期兜底） |
+| jsfs_open | 解析+校验+plan 编译+段表就绪+会话登记 | 计划预置 | 是（仅一次） |
+| jsfs_submit（读） | 无 | 设备批量直读远端 GVA | 否（probe 由 refresh/周期兜底） |
 | jsfs_prepare_write | 分配 extent、写 extent 表、layout_version++ | 无 | 是 |
 | jsfs_submit（写段） | 无 | 直写已授权段 | 否 |
 | jsfs_commit | valid 合并、size/mtime 更新、发布 | 同步相关 stream | 是 |
@@ -300,9 +300,9 @@ sequenceDiagram
     T->>M: jsfs_open(path)：逐级 probe 目录页 → inode_gva
     T->>M: 校验 MetaBlock 头（magic/self_gva/fsid/gen/CRC）+ 权限
     T->>M: 读 extent 表（layout_version 快照）
-    T->>T: plan 编译 → 五组 DVA 描述符数组物化到 HBM → 会话登记
+    T->>T: plan 编译 → 平坦段表就绪 → 会话登记
     Note over T: 稳态读：submit = 纯数据面
-    T->>P: jsfs_submit（读批次，v3 优先）
+    T->>P: jsfs_submit（读批次）
     Note over T: 追加写：两阶段
     T->>M: jsfs_prepare_write：分配 extent + extent 表 + layout_version++
     T->>P: jsfs_submit（写段，仅授权范围）
@@ -411,58 +411,86 @@ sequenceDiagram
 
 ```c
 #define JSFS_ABI_VERSION 1
-typedef uint64_t jsfs_ino_t;            /* == MetaBlock GVA == FUSE nodeid */
+
+typedef uint64_t jsfs_ino_t;
 typedef struct jsfs_file jsfs_file_t;
 typedef struct jsfs_lock jsfs_lock_t;
 
-typedef struct {                        /* stream 一律 void*，公开头零 CANN 依赖 */
-    uint32_t  struct_size;
-    uint32_t  abi_version;
-    uint32_t  device_id;
-    uint32_t  flags;                    /* JSFS_OPEN_READ / _WRITE / _STRICT */
-    uint64_t  prefetch_bytes;           /* plan 预取窗口；0=全量 */
-    void     *stream;                   /* 默认 aclrtStream（语义见底座） */
-    char      store_url[256];           /* 控制面 bootstrap（可空：走默认发现） */
-    uint64_t  fsid;
+typedef struct {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t device_id;
+    uint32_t flags;
+    uint64_t prefetch_bytes;
+    void    *stream;
+    char     store_url[256];
+    uint64_t fsid;
 } jsfs_config_t;
 
 typedef struct {
-    uint64_t file_offset;               /* 文件逻辑偏移 */
-    uint64_t local_dva;                 /* 用户 HBM buffer 地址 */
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t flags;
+} jsfs_open_options_t;
+
+typedef struct {
+    uint64_t file_offset;
+    uint64_t local_dva;
     uint64_t size;
     uint32_t is_write;
     uint32_t flags;
 } jsfs_io_seg_t;
 
 typedef struct {
-    const jsfs_io_seg_t *segs;          /* host 数组，库内拷入 HBM 描述符 */
+    const jsfs_io_seg_t *segs;
     uint32_t count;
-    uint32_t flags;                     /* JSFS_BATCH_* 合批提示 */
+    uint32_t flags;
 } jsfs_io_batch_t;
 
-/* 生命周期 */
 int32_t jsfs_init(const jsfs_config_t *cfg);
 void    jsfs_uninit(void);
-
-/* 文件会话：解析→校验→plan 编译→HBM 物化→会话登记 */
 int32_t jsfs_open(const char *path, uint32_t flags,
                   const jsfs_open_options_t *opt, jsfs_file_t **out);
-int32_t jsfs_close(jsfs_file_t *file, uint32_t flags);   /* 处理未提交 prepare */
-
-/* 稳态数据面（读任意段；写段必须落在已 prepare 窗口） */
+int32_t jsfs_close(jsfs_file_t *file, uint32_t flags);
 int32_t jsfs_submit(jsfs_file_t *file, const jsfs_io_batch_t *batch, void *stream);
-
-/* 写协议两阶段 */
 int32_t jsfs_prepare_write(jsfs_file_t *file, uint64_t offset, uint64_t length);
-int32_t jsfs_commit(jsfs_file_t *file, uint32_t flags);  /* 0 才表示本写事务发布 */
-
-/* 布局失效恢复 */
+int32_t jsfs_commit(jsfs_file_t *file, uint32_t flags);
 int32_t jsfs_refresh(jsfs_file_t *file, uint64_t expected_layout);
-
-/* 咨询式分布式锁（可选） */
 int32_t jsfs_lock(jsfs_file_t *file, uint32_t mode, uint32_t ttl_ms, jsfs_lock_t **out);
 int32_t jsfs_unlock(jsfs_lock_t *lock);
 ```
+
+`stream` 一律为 `void*`，公开头零 CANN 依赖。`jsfs_ino_t` 即 MetaBlock GVA，同时是 FUSE nodeid（0/1 保留）。
+
+**结构字段说明**：
+
+| 结构 | 字段 | 说明 |
+| --- | --- | --- |
+| jsfs_config_t | struct_size / abi_version | 结构大小与 ABI 版本；不匹配拒绝初始化 |
+| jsfs_config_t | device_id | NPU 设备号 |
+| jsfs_config_t | flags | JSFS_OPEN_READ / JSFS_OPEN_WRITE / JSFS_OPEN_STRICT |
+| jsfs_config_t | prefetch_bytes | 布局计划预取窗口；0 表示全量 |
+| jsfs_config_t | stream | 默认 stream（底座 stream 语义） |
+| jsfs_config_t | store_url | 控制面 bootstrap 地址；空串走默认发现 |
+| jsfs_config_t | fsid | 文件系统实例标识 |
+| jsfs_open_options_t | struct_size / abi_version / flags | 会话级选项，预留扩展 |
+| jsfs_io_seg_t | file_offset / local_dva / size | 文件逻辑偏移、用户 HBM buffer 地址、本段字节数 |
+| jsfs_io_seg_t | is_write | 0 读 / 1 写；写段必须落在已 prepare 窗口 |
+| jsfs_io_seg_t | flags | 段级属性（预留） |
+| jsfs_io_batch_t | segs / count / flags | host 段数组、段数、批量属性（预留）；库内映射为底座四组数组递交 |
+
+**函数语义**：
+
+| 函数 | 语义 |
+| --- | --- |
+| jsfs_init / jsfs_uninit | 进程加入单池（NEAR）／退出 |
+| jsfs_open | 解析→校验→plan 编译→段表就绪→会话登记 |
+| jsfs_close | 会话终止；处理未提交 prepare |
+| jsfs_submit | 稳态数据面批量提交；读任意段，写段须已 prepare；返回 0 仅表示入队成功 |
+| jsfs_prepare_write | 写阶段①：分配 extent、写 extent 表、layout_version++ |
+| jsfs_commit | 写阶段②：valid 合并、size/mtime 发布；返回 0 才表示本写事务完成 |
+| jsfs_refresh | 布局失效后废弃旧计划并重新编译 |
+| jsfs_lock / jsfs_unlock | 咨询式分布式锁；句柄含全局单调 fencing token |
 
 **错误码**（与 `common/status.h` 对齐）：
 
@@ -481,57 +509,73 @@ int32_t jsfs_unlock(jsfs_lock_t *lock);
 
 ```python
 import jsfs
-jsfs.init(config)                       # 同 jsfs_init
-f = jsfs.open("/mnt/jsfs/data.bin", flags=jsfs.READ | jsfs.WRITE, prefetch_bytes=64<<20)
+
+jsfs.init(config)
+f = jsfs.open("/mnt/jsfs/data.bin", flags=jsfs.READ | jsfs.WRITE, prefetch_bytes=64 << 20)
 jsfs.prepare_write(f, offset, length)
-jsfs.submit(f, segments, stream)        # segments: [(file_offset, dva, size, is_write)]
+jsfs.submit(f, segments, stream)
 jsfs.commit(f)
 jsfs.refresh(f, expected_layout)
 jsfs.close(f)
-lk = jsfs.lock(f, mode=jsfs.LOCK_EX, ttl_ms=30000); jsfs.unlock(lk)
+lk = jsfs.lock(f, mode=jsfs.LOCK_EX, ttl_ms=30000)
+jsfs.unlock(lk)
 ```
 
 绑定层只做参数转换与错误码→异常映射（JSFSError 层级）；ABI 版本不符时 import 即报错。
 
 #### 4.2.3 模块 SPI 接口（src/*/include，仓库内可见，不安装）
 
-**pool（数据面内存池抽象）**：
+**`pool/include/pool_backend.h`**：
 
 ```cpp
-// pool_backend.h
 enum class Media { HOST, DEVICE };
 struct GvaInfo   { Gva gva; uint32_t owner_rank; uint64_t size; };
-struct LocalView { void* ptr; uint32_t rank; };        // 仅本地槽有效
-struct DeviceBatchDesc {                            // 形状对齐 smem_ralloc_device_copy_batch_v2/v3
-    uint64_t src_array, dst_array, size_array;      // uint64 数组的 DVA
-    uint64_t rank_array, write_array;               // uint32 数组的 DVA
-    uint32_t count, peer_rank, is_write, db_batch;
+struct LocalView { void* ptr; uint32_t rank; };
+struct DeviceBatchDesc {
+    const uint64_t *sources;
+    const uint64_t *destinations;
+    const uint64_t *data_sizes;
+    uint32_t        batch_size;
 };
-struct HostBatchDesc {                              // host 批量（FUSE 回退）
-    const uint64_t *src, *dst, *sizes; uint32_t count; uint32_t flags;
+struct HostBatchDesc {
+    const uint64_t *src;
+    const uint64_t *dst;
+    const uint64_t *sizes;
+    uint32_t        count;
+    uint32_t        flags;
 };
 class IPoolBackend {
 public:
     virtual ~IPoolBackend() = default;
-    virtual Status Join(const PoolConfig&) = 0;             // 单池 create+join（幂等）
+    virtual Status Join(const PoolConfig&) = 0;
     virtual Status Allocate(uint64_t size_2m_aligned, Media, GvaInfo* out) = 0;
-    virtual Status GvaToLocalPtr(Gva, LocalView* out) = 0;  // 本地槽直指；远端返回失败
+    virtual Status GvaToLocalPtr(Gva, LocalView* out) = 0;
     virtual Status Copy(Gva src, Gva dst, uint64_t size, uint32_t flags) = 0;
-    virtual Status BatchCopy(const HostBatchDesc&) = 0;     // mf: smem_ralloc_copy_batch
+    virtual Status BatchCopy(const HostBatchDesc&) = 0;
     virtual Status DeviceBatchCopy(const DeviceBatchDesc&, void* stream) = 0;
-                                                            // mf: device_copy_batch_v3，不满足转 v2
-                                                            // shm: memcpy 模拟
     virtual Status Wait() = 0;
     virtual Status Shutdown() = 0;
 };
-// pool_registry.h：按配置名创建 adapter（"mf" / "posix_shm"）
-std::unique_ptr<IPoolBackend> CreatePoolBackend(std::string_view name);
 ```
 
-**control（FS 自定义控制面）**：
+`DeviceBatchDesc` 形状与 `smem_ralloc_batch_copy_params_t` 一致：四组数组整体递交，传输方向由底座按段地址自动判定，读写段允许混合，单批超限由 adapter 分批递交。`LocalView` 仅本地槽返回有效指针，远端槽返回失败。
+
+**`pool/include/pool_registry.h`**：`CreatePoolBackend(std::string_view name)`，按配置名创建 adapter（"mf" / "posix_shm"）。
+
+**adapter 映射**：
+
+| 接口 | mf_adapter | posix_shm_adapter |
+| --- | --- | --- |
+| Join | `smem_ralloc_init` / `smem_ralloc_create`（单池 bootstrap） | /dev/shm 建池，进程号模拟 rank |
+| Allocate | `smem_ralloc_extend_local_mem` / `smem_ralloc_extend_remote_mem` | shm 内 bump 分配（模拟 rank 槽） |
+| GvaToLocalPtr | `smem_ralloc_get_mem_ptr_by_rank` + 槽有效范围校验 | 直接返回本地指针 |
+| Copy / BatchCopy / Wait | `smem_ralloc_copy` / `smem_ralloc_copy_batch` / `smem_ralloc_wait` | memcpy / 循环 memcpy |
+| DeviceBatchCopy | `smem_ralloc_device_copy_batch` | 循环 memcpy 模拟 |
+| Shutdown | `smem_ralloc_uninit` | 资源清理 |
+
+**`control/include/control_store.h` / `control/include/cluster.h` / `control/include/lock.h`**：
 
 ```cpp
-// control_store.h —— 控制面底座 KV
 class IControlStore {
 public:
     virtual Status Get(std::string_view key, std::string* val) = 0;
@@ -542,54 +586,66 @@ public:
     virtual Status Watch(std::string_view prefix, WatchCb cb) = 0;
 };
 
-// cluster.h —— 成员/leader（全部经 IControlStore 实现，无自有存储）
 class IClusterManager {
 public:
-    virtual Status Join(const MemberInfo&) = 0;             // 注册+心跳续租启动
+    virtual Status Join(const MemberInfo&) = 0;
     virtual Status Leave() = 0;
-    virtual std::vector<MemberInfo> Members() = 0;          // 含存活状态（TTL 判定）
-    virtual Status ElectLeader(std::string_view scope, LeaderCb cb) = 0;  // CAS+TTL 竞选
+    virtual std::vector<MemberInfo> Members() = 0;
+    virtual Status ElectLeader(std::string_view scope, LeaderCb cb) = 0;
 };
 
-// lock.h —— 咨询式分布式锁
 class ILockService {
 public:
     virtual Status Acquire(uint64_t ino, LockMode, uint32_t ttl_ms, LockHandle** out) = 0;
-                                                            // 键 lock:<fsid>:<ino>；CAS+lease；返回 fencing token
     virtual Status Renew(LockHandle*) = 0;
     virtual Status Release(LockHandle*) = 0;
 };
-
-// mesh（src/control/src/mesh.cc，无 SPI 头，daemon 内部装配）
-//   PublishInvalidate({ino, version}) / Subscribe(cb)：TCP+protobuf，best-effort，失败静默降级
 ```
 
-**meta（池内元数据，daemon 与 client 共用）**：
+**接口语义**：
+
+| 接口 | 语义 |
+| --- | --- |
+| IControlStore | 控制面底座 KV：Get/Set/CAS/Lease（TTL 签发）/Renew（续租）/Watch（前缀订阅）；由自研 store_service 实现 |
+| IClusterManager | 成员与 leader：Join 注册并启动心跳续租；Members 含 TTL 存活判定；ElectLeader 经 CAS+TTL 竞选。全部经 IControlStore 实现，无自有存储 |
+| ILockService | 咨询式分布式锁：键 `lock:<fsid>:<ino>`，CAS+lease；Acquire 返回含全局单调 fencing token 的句柄；Renew 后台续租；持有者崩溃由 lease 过期自动释放 |
+| mesh | daemon 间 TCP+protobuf 链路（`control/src/mesh.cc`，无 SPI 头）：PublishInvalidate / Subscribe，best-effort，失败静默降级 |
+
+**`meta/include/meta_access.h` / `dir_tree.h` / `extent_tree.h` / `allocator.h`**（daemon 与 client 共用）：
 
 ```cpp
-// meta_access.h —— probe 与块读写原语（validate-then-use 的底座）
-struct BlockHead { uint64_t generation, sequence, version_field; };
-Status ReadMeta(Gva ino, MetaBuf* out, const ReadOpt& opt);   // 本地直读 / 远端 4K 拷贝
-Status ProbeHead(Gva ino, BlockHead* out);                    // 本地 deref / 远端 ≤128B 拷贝
-Status WriteMeta(Gva ino, const MetaMut& mut);                // sequence++ + CRC 重算（单写契约下无锁）
+struct BlockHead { uint64_t generation; uint64_t sequence; uint64_t version_field; };
 
-// dir_tree.h
-Status Lookup(Gva dir, std::string_view name, DirEntry* out); // O(logN) 页读 + 完整名比较
-Status Insert(Gva dir, const DirEntry&);   Status Remove(Gva dir, std::string_view);
+Status ReadMeta(Gva ino, MetaBuf* out, const ReadOpt& opt);
+Status ProbeHead(Gva ino, BlockHead* out);
+Status WriteMeta(Gva ino, const MetaMut& mut);
+
+Status Lookup(Gva dir, std::string_view name, DirEntry* out);
+Status Insert(Gva dir, const DirEntry& entry);
+Status Remove(Gva dir, std::string_view name);
 Status ReadDir(Gva dir, Cookie in, DirPage* out, Cookie* next);
 
-// extent_tree.h
-Status LoadPlan(Gva file, ExtentPlan* out);                   // 内联+树 → 按 chunk 排序平数组
-Status AddExtent(Gva file, const ExtentRecord&);              // prepare 路径
-Status CommitValid(Gva file, const ValidUpdate&);             // commit 路径
-Status Truncate(Gva file, uint64_t new_size);                 // 旧块 DELETING→quarantine
+Status LoadPlan(Gva file, ExtentPlan* out);
+Status AddExtent(Gva file, const ExtentRecord& record);
+Status CommitValid(Gva file, const ValidUpdate& update);
+Status Truncate(Gva file, uint64_t new_size);
 
-// allocator.h（进程内，slice 所有权）
-Status AllocMeta(BlockRef* out);           Status AllocData(uint64_t chunks, DataRef* out);
-Status FreeDataQuarantine(const DataRef&); Status SliceReserve(uint64_t bytes);  // 高水位预取
+Status AllocMeta(BlockRef* out);
+Status AllocData(uint64_t chunks, DataRef* out);
+Status FreeDataQuarantine(const DataRef& ref);
+Status SliceReserve(uint64_t bytes);
 ```
 
-**client（SDK 内部分层）**：`cabi.cc`（jsfs.h 实现入口）→ `fs_client.cc`（会话/锁）→ `npu/plan_builder.cc`（extent plan→五组 HBM 数组，含零段标注）→ `npu/npu_io.cc`（合批：同 rank/方向/mkey 聚合 v3，其余 v2；段生命周期跟踪）→ `stream_mgr.cc`（stream/事件生命周期，覆盖异步与图回放）。
+**接口语义**：
+
+| 头文件 | 语义 |
+| --- | --- |
+| meta_access.h | probe 与块读写原语：ReadMeta 本地直读或远端 4KiB 拷贝；ProbeHead 本地解引用或远端 ≤128B 拷贝；WriteMeta 整块重写 + sequence 递增 + CRC 重算（单写契约下无锁） |
+| dir_tree.h | Lookup O(logN) 页读并完整比较名称；Insert/Remove 目录项；ReadDir 沿叶链分页 |
+| extent_tree.h | LoadPlan 将内联+树压平为按 chunk 排序的平数组；AddExtent 服务 prepare；CommitValid 服务 commit；Truncate 旧块 DELETING 后进 quarantine |
+| allocator.h | 进程内 slice 所有权分配：4KiB 元数据槽 / 2MiB 数据块 / quarantine 释放 / 高水位 slice 预取 |
+
+**client（SDK 内部分层）**：`cabi.cc`（jsfs.h 实现入口）→ `fs_client.cc`（会话与锁）→ `npu/plan_builder.cc`（extent plan 编译为平坦段表，四组数组就绪形态，含零段标注）→ `npu/npu_io.cc`（批量递交：段裁剪/映射/组装四组数组，分批递交与段完成统计）→ `stream_mgr.cc`（stream 与事件生命周期）。
 
 #### 4.2.4 三层可见性规则（CI 硬规则）
 
@@ -608,7 +664,7 @@ Status FreeDataQuarantine(const DataRef&); Status SliceReserve(uint64_t bytes); 
 
 ```
 use(entry):
-    head = ProbeHead(entry.ino)            # 本地 deref 免费；远端 ≤128B copy
+    head = ProbeHead(entry.ino)
     if head.generation == entry.generation
        and head.sequence  == entry.sequence
        and head.version_field == entry.version
@@ -626,10 +682,10 @@ use(entry):
 1. **路径解析**：剥挂载前缀 → 逐级 `Lookup`（每级先 `ProbeHead` 目录块，validate-then-use）→ 目标 `inode_gva`。
 2. **块校验+权限**：magic/self_gva/fsid/generation/CRC；uid/gid/mode；确认 FILE 类型。
 3. **plan 生成**：`LoadPlan` 按 layout_version 快照压平 extent 表；valid bitmap/range → 数据段+零段标注。
-4. **HBM 物化**：五组描述符数组（offset/local 段由 submit 时生成，gva/rank/size 预置）拷入 HBM；`prefetch_bytes` 控制窗口，越界段触发 refresh。
+4. **段表编译**：plan 压平为平坦段表（四组数组就绪形态，host 侧常驻）；`prefetch_bytes` 控制编译窗口，越界段触发 refresh。
 5. **会话登记**：`session_refs++`、io_lease 启动（心跳派生，默认 30s 后台续租）。
 
-稳态 `jsfs_submit`：段裁剪（offset≥size EOF）→ 按 chunk 二分映射（校验 layout_version/边界/rank）→ 零段设备清零不发远端读 → 按 rank/方向/mkey 分组合批（v3 优先，v2 兜底）→ 一次 kernel launch 入队。全程无控制面。
+稳态 `jsfs_submit`：段裁剪（offset≥size 直接 EOF）→ 按 chunk 二分映射（校验 layout_version/边界/rank）→ 零段设备清零不发远端拷贝 → 组装四组数组递交 `DeviceBatchCopy`（方向由底座按段判定，超限分批）。全程无控制面。
 
 #### 4.3.3 写协议与元数据更新时机
 
@@ -660,11 +716,12 @@ use(entry):
 - **数据崩溃标记复用 valid bitmap**：prepare 已写 extent 表但数据未 commit 即崩溃 → 工作副本未合并 → 该区域读零（自然回滚），无需数据 journal。
 - **重挂载 `repair_scan`**：扫描元数据区 CRC；孤儿 extent（无 inode 引用）回收进 quarantine；`session_refs` 按 TTL 清零；superblock 校验取新。
 
-#### 4.3.6 路由与合批（数据面）
+#### 4.3.6 路由与批量递交（数据面）
 
-- 段映射：`chunk_index = offset >> 21`；跨 extent/跨 rank 拆段；同 rank+同方向+同 mkey 聚合 → v3 均匀批次（`peer_rank/is_write` 标量 + 单 mkey 断言），否则 v2 统一批次。
-- 描述符数组 HBM 化并跟踪生命周期：必须覆盖异步执行与图回放周期；复用前 stream 序保证安全。
-- 错误路由安全降级：底座 kernel 侧 MR 查找 miss 时 WQE 跳过（不腐坏数据），错误经段完成统计暴露。
+- 段映射：`chunk_index = offset >> 21`；跨 extent/跨 rank 拆段；零段设备清零、不发远端拷贝。
+- 段表组织：plan 按逻辑 chunk 序与 owner_rank 排序编译，提升底座判向后的传输局部性。
+- 批量递交：`DeviceBatchDesc` 四组数组整体递交，方向由底座按段地址自动判定（读写段允许混合）；单批段数超过底座单次 kernel 启动上限时由 mf_adapter 分批递交，语义不变。
+- 失败语义：单批部分段失败返回段级完成详情，不把跳过段当成功；地址与范围由 plan_builder 单点构造并校验，杜绝错误输入。
 
 ---
 
@@ -674,7 +731,7 @@ use(entry):
 
 | 通路 | 载体 | 协议 | 用途 |
 | --- | --- | --- | --- |
-| FS↔池（数据面） | memfabric libmf_smem（用户安装） | smem_ralloc 系 API | extend/copy/device_copy_batch_v2/v3 |
+| FS↔池（数据面） | memfabric libmf_smem（用户安装） | smem_ralloc 系 API | extend/copy/device_copy_batch |
 | FS↔池（控制） | libmf_smem | smem_ralloc init/create/join | 单池 bootstrap；不复用其内部 RPC 作 FS 语义通道 |
 | daemon/SDK↔store_service | TCP + protobuf（自研，`control/proto/`） | GET/SET/CAS/LEASE/RENEW/WATCH | bootstrap 发现、成员、锁、fencing |
 | daemon↔daemon（mesh） | TCP + protobuf | InvalidateNotify / MemberEvent | 失效 hint、事件广播（best-effort） |
@@ -695,7 +752,7 @@ use(entry):
 | MetaBlock/页 | 分配器（4KiB/16KiB） | unlink→quarantine（inode 永久） | 修复扫描 |
 | 数据块 | prepare/写路径 | DELETING→quarantine→freelist | 修复扫描 |
 | SDK 会话 | jsfs_open | jsfs_close | io_lease TTL（30s） |
-| HBM 描述符数组 | open/refresh | refresh 替换/会话结束（覆盖异步+图回放） | stream 序 |
+| 平坦段表 | open/refresh 编译 | refresh 替换/会话结束 | stream 序 |
 | 锁 | Acquire | Release / TTL | lease 过期 |
 | bounce 缓冲 | daemon 启动注册（如 512MiB） | daemon 退出 | 信号量限流防打满 |
 
@@ -715,7 +772,7 @@ use(entry):
 | mesh 断连 | 连接断开 | 静默降级 probe-only | 无正确性影响 |
 | NPU 卡失效 | runtime/stream 错误 | 该卡队列失败并释放会话；其他卡继续 | 远端已 commit 数据不受影响 |
 | Allocate 失败 | 返回 ENOSPC/EIO | 不修改业务元数据；换 rank 重试；slab 预取兜底 | 无部分提交 |
-| 描述符路由错误 | 段完成统计 + 可选校验 | 停相关会话，重建 plan；不把跳过段当成功 | 可定位、可重试 |
+| 地址与范围错误 | 段被跳过或读写错块 | plan_builder 单点构造并校验；probe 边界校验；段完成统计；不把跳过段当成功 |
 | 旧布局计划引用新块 | probe ESTALE | refresh 重新编译 | quarant­ine 等待期防写入串块 |
 
 ### 6.2 挂载与恢复流程
@@ -792,7 +849,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 
 ### 8.3 实机测试（npu_it，A3）
 
-- 跨节点/跨 rank/跨卡数据校验；v3 批次覆盖率；图捕获回放正确性。
+- 跨节点/跨 rank/跨卡数据校验；批量段数与分批递交正确性；异步执行与 stream 同步语义。
 - 崩溃注入：prepare 后 kill（读零回滚）、commit 后 kill（已发布）、torn superblock（A/B 择旧）。
 - 性能口径（§10.4）与 24h 长稳（无泄漏、无版本漂移）。
 
@@ -829,8 +886,8 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | TTL 窗口陈旧镜像 | 跨节点查不到新文件/读到旧属性 | open/prepare/commit 强制重验证；负缓存短 TTL；strict 模式 TTL=0 |
 | store_service/lock 单点 | 锁/hint 不可用 | 正确性不依赖（probe-only 降级）；生产 3 实例冷备 |
 | 元数据块 torn write | inode 元数据损坏 | 整块重写+CRC；修复扫描；明示单副本边界 |
-| 大文件 HBM 计划过大 | 显存占用/注册时间 | prefetch 窗口；越界 refresh；压缩段表示 |
-| 描述符路由错误 | 段被跳过但误判成功 | 可信生成（plan_builder 单点构造）+ 段完成统计 + 联调期强制校验 |
+| 大文件段表过大 | 内存占用/编译时间 | prefetch 窗口；越界 refresh；压缩段表示 |
+| 地址与范围错误 | 段被跳过或读写错块 | plan_builder 单点构造并校验边界；段完成统计；联调期强制校验 |
 | 56-bit/大地址跨度 | GVA 不一致风险 | 基线限制单池 ≤32TiB；超限为后续专项 |
 
 ---
@@ -842,7 +899,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | M1 池抽象与寻址（~2w） | `IPoolBackend` + posix_shm_adapter + `common`（Gva/Status/codec）；GVA→ptr/copy 原语 | 单测全绿；多进程"伪池"共享读写打通 |
 | M2 元数据子系统（~3w） | superblock/metablock/dir_tree/extent_tree/allocator/repair_scan；mkfs 工具 | 字节布局对照模型测试；多进程目录树共享；quarantine/ABA 用例通过 |
 | M3 FUSE daemon（~3w） | fuse_ops 全集 + inode_cache（validate-then-use）+ data_host 回退 + session | POSIX 子集集成测试；probe/TTL/strict 行为符合 §4.3.1 |
-| M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter（含 v3/v2 合批） | mock 全链路通过；mf_adapter 在目标池上跑通 extend/copy/device_copy |
+| M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter（device_copy_batch 接入） | mock 全链路通过；mf_adapter 在目标池上跑通 extend/copy/device_copy |
 | M5 控制面与 Python（~2w） | store_service/cluster/lock/mesh；pybind11 wheel；分布式锁 API | 锁/成员/失效 hint 集成测试；降级模式验证；python 示例通过 |
 | M6 A3 实测与长稳（~2w） | npu_it 全套；性能三口径基线；部署手册（script/deploy） | 发布准入（§8.4）全部满足 |
 
@@ -857,7 +914,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | `IPoolBackend::Join` | `smem_ralloc_init` / `smem_ralloc_create` / `smem_ralloc_extend_*_mem` | 单池 bootstrap 与 slice 获取 |
 | `IPoolBackend::GvaToLocalPtr` | `smem_ralloc_get_mem_ptr_by_rank` + 槽有效范围校验 | 仅本地槽返回有效指针 |
 | `IPoolBackend::Copy/BatchCopy` | `smem_ralloc_copy` / `smem_ralloc_copy_batch` / `smem_ralloc_wait` | 引擎自动选路 |
-| `IPoolBackend::DeviceBatchCopy` | `smem_ralloc_device_copy_batch_v3`（条件满足）/ `_v2` | 五组 DVA 描述符数组直传 |
+| `IPoolBackend::DeviceBatchCopy` | `smem_ralloc_device_copy_batch` | 四组数组直传，方向底座按段自判 |
 | 成员/事件 | `smem_ralloc_get_group_ranks` / `set_group_event_handler` | 池成员变化感知（FS 集群管理另用自研 store） |
 | 设备上下文 | `smem_ralloc_get_entity_id`（AICore 自发现） | aicore_operator 示例使用 |
 
