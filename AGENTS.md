@@ -1,0 +1,35 @@
+# JSFS
+
+GVA 统一编址共享内存文件系统。设计文档：`docs/design_jsfs.md`。
+
+## 构建与测试（WSL2）
+
+```bash
+wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure"
+```
+
+- `JSFS_WITH_MF=OFF`（默认）：全链路跑 `posix_shm_adapter`，零 libfuse/libmf_smem 依赖
+- `JSFS_WITH_NPU=OFF`（默认）：M4 后启用
+- 构建目录：`build/`；单测二进制：`build/tests/unit/test_*`
+
+## 结构
+
+```
+include/jsfs.h          唯一对外 C 头（M3）
+src/common              Gva/Status/layout_codec/log
+src/pool                pool_backend.h/pool_registry.h（内部适配接口）
+  ├ posix_shm_adapter   /dev/shm 模拟池（M1）
+  └ mf_adapter          memfabric ralloc（M4，JSFS_WITH_MF=ON）
+src/meta                池内权威元数据（M2）
+src/control             自研控制面（M5）
+src/daemon              FUSE daemon（M3）
+src/client              SDK（M4）
+tests/unit              单测（posix_shm_adapter）
+```
+
+## 约定
+
+- C++20，模块 include 一层扁平（`src/<mod>/include/`），模块间引用 `#include "<header>.h"`
+- 代码不加注释（对外发布规范）
+- `jsfs::Gva` 禁止解引用；Host 访问池内存只经 `IPoolBackend::GvaToLocalPtr`（仅本地槽）或 copy 接口
+- 对外接口变更须先改 `docs/design_jsfs.md`
