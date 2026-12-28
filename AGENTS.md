@@ -9,8 +9,8 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 ```
 
 - 默认全链路（mkfs/daemon/SDK）走 `mf_adapter` host 轮（自研轻量池，零外部依赖）
-- `JSFS_WITH_MF=ON` + `ASCEND_HOME_PATH`（含 asccomm 头）：编译 AIV kernel fatbin（CANN 工具链）
-- 设备轮 host 代码零 CANN 依赖默认编译；运行时 `JSFS_MF_DEVICE=1` 开启（`JSFS_MF_FATBIN`/`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`/`JSFS_EID_CONF`/`JSFS_DEVICE_ID` 配置，详见设计文档 §4.2.3）
+- `JSFS_WITH_MF=ON` + `ASCEND_HOME_PATH`（含 asccomm 头）：编译 AIV kernel fatbin 并激活 `JSFS_MF_CANN` 实体路径（单 endpoint + `make_multi_channel_handle` 共享 Jetty 多通道，链接 libascendcl）
+- 设备轮 host 代码默认零 CANN 依赖编译（dlsym 回退通道路径）；运行时 `JSFS_MF_DEVICE=1` 开启（`JSFS_MF_FATBIN`/`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`/`JSFS_EID_CONF`/`JSFS_DEVICE_ID` 配置，详见设计文档 §4.2.3）
 - `posix_shm_adapter` 仅作单测回归参照（池文件名 `jsfs_shm_<fsid>`）
 - SDK mock bootstrap：`JSFS_RANK`（默认 1）、`JSFS_DATA_DIR`（默认 /dev/shm）
 - 构建目录：`build/`；单测二进制：`build/tests/test_*`

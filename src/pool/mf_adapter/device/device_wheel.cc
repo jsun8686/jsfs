@@ -6,7 +6,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <unordered_map>
+#include <vector>
+
+#if JSFS_MF_CANN
+#include "asccomm/asccomm_host.h"
+#endif
 
 namespace jsfs::pool {
 
@@ -23,6 +27,9 @@ constexpr uint32_t kSchemModeAttr = 1;
 constexpr uint32_t kEngineTypeAttr = 3;
 constexpr uint32_t kTimeoutUsAttr = 8;
 constexpr uint32_t kEngineTypeAiv = 1;
+constexpr uint64_t kEntityHeaderSize = 24;
+constexpr uint64_t kRemoteInfoSize = 32;
+constexpr uint32_t kChannelIdxNone = 0xFFFFFFFFu;
 
 struct DescRecord {
     uint32_t magic;
@@ -35,16 +42,17 @@ struct DescRecord {
 struct KernelArgs {
     uint64_t segs;
     uint64_t seg_count;
-    uint64_t channel;
+    uint64_t channels;
+    uint64_t channel_count;
     uint64_t status;
 };
 
 struct TableEntry {
     uint64_t dst;
     uint64_t src;
-    uint32_t dir;
-    uint32_t reserved;
     uint64_t len;
+    uint32_t dir;
+    uint32_t channel_idx;
 };
 
 union LaunchAttrVal {
@@ -101,13 +109,19 @@ struct DeviceWheel::Impl {
     struct Peer {
         EndpointDesc ep_desc;
         uint64_t imported_base = 0;
-        uint64_t client_handle = 0;
-        uint64_t server_handle = 0;
-        uint64_t table_capacity = 0;
-        void* table_buffer = nullptr;
-        void* status_buffer = nullptr;
     };
     std::vector<Peer> peers;
+    std::vector<uint32_t> peer_channel_idx;
+
+    std::vector<uint64_t> channel_handles;
+    void* channel_table_buffer = nullptr;
+    uint64_t multi_entity = 0;
+    uint64_t channel_array = 0;
+    uint32_t channel_count = 0;
+
+    void* table_buffer = nullptr;
+    uint64_t table_capacity = 0;
+    void* status_buffer = nullptr;
 
     void* kernel_fn = nullptr;
     void* binary = nullptr;
@@ -117,8 +131,10 @@ struct DeviceWheel::Impl {
     Status CreateEndpoint(const std::vector<std::vector<uint8_t>>& eids);
     Status ExchangeDescs();
     Status CreateChannels();
-    Status RunPeer(Peer* peer, const std::vector<TableEntry>& entries,
-                   const std::vector<uint32_t>& round_index, uint32_t* failed_index);
+    Status WaitChannelsReady();
+    Status UploadChannelTable();
+    Status RunRound(const std::vector<TableEntry>& entries,
+                    const std::vector<uint32_t>& round_index, uint32_t* failed_index);
 };
 
 DeviceWheel::DeviceWheel() : impl_(std::make_unique<Impl>()) {}
@@ -366,10 +382,65 @@ Status DeviceWheel::Impl::CreateChannels()
 {
     const uint32_t world = config.world;
     const uint32_t rank = config.rank;
-    for (uint32_t peer = 0; peer < world; ++peer) {
-        if (peer == rank) {
+    const uint32_t count = world - 1;
+    peer_channel_idx.assign(world, kChannelIdxNone);
+    std::vector<uint32_t> order;
+    order.reserve(count);
+    for (uint32_t r = 0; r < world; ++r) {
+        if (r == rank) {
             continue;
         }
+        peer_channel_idx[r] = static_cast<uint32_t>(order.size());
+        order.push_back(r);
+    }
+    if (count == 0) {
+        return Status::Ok();
+    }
+
+#if JSFS_MF_CANN
+    static_assert(sizeof(EndpointDesc) == sizeof(::EndpointDesc), "endpoint desc layout drift");
+
+    std::vector<::HcommChannelDesc> descs(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t peer = order[i];
+        const uint32_t src = rank < peer ? rank : peer;
+        const uint32_t dst = rank < peer ? peer : rank;
+        char name[32];
+        std::snprintf(name, sizeof(name), "jsfs_mf_c_%u_%u", src, dst);
+        const uint16_t port = static_cast<uint16_t>(20000u + src * 100u + dst);
+
+        ::HcommChannelDesc desc;
+        std::memset(&desc, 0, sizeof(desc));
+        desc.header.version = HCOMM_CHANNEL_VERSION;
+        desc.header.magicWord = HCOMM_CHANNEL_MAGIC_WORD;
+        desc.header.size = sizeof(::HcommChannelDesc);
+        std::memcpy(&desc.remoteEndpoint, &peers[peer].ep_desc, sizeof(::EndpointDesc));
+        desc.notifyNum = 1;
+        desc.exchangeAllMems = true;
+        desc.memHandles = nullptr;
+        desc.memHandleNum = 0;
+        desc.socket = nullptr;
+        desc.role = rank == src ? HCOMM_SOCKET_ROLE_CLIENT : HCOMM_SOCKET_ROLE_SERVER;
+        desc.port = port;
+        desc.qos = 0;
+        desc.channelName = name;
+        descs[i] = desc;
+    }
+
+    asc::multi_channel_handle entity = 0;
+    const int32_t ret = asc::make_multi_channel_handle(endpoint, descs.data(), count, &entity);
+    if (ret != 0 || entity == 0) {
+        return Status::Error(Code::Enodev, "make_multi_channel_handle failed ret=" +
+                                               std::to_string(ret));
+    }
+    multi_entity = entity;
+    channel_count = count;
+    channel_array = entity + kEntityHeaderSize + count * kRemoteInfoSize;
+    return Status::Ok();
+#else
+    channel_handles.assign(count, 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t peer = order[i];
         const uint32_t src = rank < peer ? rank : peer;
         const uint32_t dst = rank < peer ? peer : rank;
         char name[32];
@@ -397,38 +468,67 @@ Status DeviceWheel::Impl::CreateChannels()
             handle == 0) {
             return Status::Error(Code::Enodev, "HcommChannelCreate failed");
         }
-        if (rank == src) {
-            peers[peer].client_handle = handle;
-        } else {
-            peers[peer].server_handle = handle;
-        }
+        channel_handles[i] = handle;
     }
+    Status s = WaitChannelsReady();
+    if (s.IsError()) {
+        return s;
+    }
+    s = UploadChannelTable();
+    if (s.IsError()) {
+        return s;
+    }
+    channel_count = count;
+    channel_array = reinterpret_cast<uint64_t>(channel_table_buffer);
+    return Status::Ok();
+#endif
+}
 
+Status DeviceWheel::Impl::WaitChannelsReady()
+{
+    if (channel_handles.empty()) {
+        return Status::Ok();
+    }
     const uint64_t deadline = NowMs() + config.link_timeout_ms;
-    for (uint32_t peer = 0; peer < world; ++peer) {
-        if (peer == rank) {
-            continue;
+    std::vector<int32_t> status(channel_handles.size(), 0);
+    while (true) {
+        if (libs.hcomm().channel_get_status(channel_handles.data(),
+                                            static_cast<uint32_t>(channel_handles.size()),
+                                            status.data()) != 0) {
+            return Status::Error(Code::Enodev, "HcommChannelGetStatus failed");
         }
-        uint64_t handle = peers[peer].client_handle;
-        if (handle == 0) {
-            handle = peers[peer].server_handle;
-        }
-        while (true) {
-            int32_t status = 0;
-            if (libs.hcomm().channel_get_status(&handle, 1, &status) != 0) {
-                return Status::Error(Code::Enodev, "HcommChannelGetStatus failed");
-            }
-            if (status == 0) {
-                break;
-            }
-            if (status >= 2) {
+        bool all_ready = true;
+        for (int32_t item : status) {
+            if (item >= 2) {
                 return Status::Error(Code::Enodev, "channel link failed");
             }
-            if (NowMs() > deadline) {
-                return Status::Error(Code::Etimedout, "channel link timeout");
+            if (item != 0) {
+                all_ready = false;
             }
-            usleep(static_cast<useconds_t>(kLinkPollIntervalMs * 1000));
         }
+        if (all_ready) {
+            return Status::Ok();
+        }
+        if (NowMs() > deadline) {
+            return Status::Error(Code::Etimedout, "channel link timeout");
+        }
+        usleep(static_cast<useconds_t>(kLinkPollIntervalMs * 1000));
+    }
+}
+
+Status DeviceWheel::Impl::UploadChannelTable()
+{
+    if (channel_handles.empty()) {
+        return Status::Ok();
+    }
+    const size_t bytes = channel_handles.size() * sizeof(uint64_t);
+    if (libs.rt().aclrt_malloc(&channel_table_buffer, bytes, 0) != 0 ||
+        channel_table_buffer == nullptr) {
+        return Status::Error(Code::Enodev, "channel table alloc failed");
+    }
+    if (libs.rt().aclrt_memcpy(channel_table_buffer, bytes, channel_handles.data(), bytes,
+                               1) != 0) {
+        return Status::Error(Code::Eio, "channel table upload failed");
     }
     return Status::Ok();
 }
@@ -582,16 +682,18 @@ Status DeviceWheel::ExecuteRound(const RoundSegment* segments, uint32_t count,
             continue;
         }
 
-        Impl::Peer& peer = impl_->peers[static_cast<uint32_t>(host_rank)];
-        if (peer.client_handle == 0) {
+        const uint32_t channel_idx = impl_->peer_channel_idx[static_cast<uint32_t>(host_rank)];
+        if (channel_idx == kChannelIdxNone || channel_idx >= impl_->channel_count) {
             if (failed_index != nullptr) {
                 *failed_index = i;
             }
             return Status::Error(Code::Enodev, "peer channel missing");
         }
+        const Impl::Peer& peer = impl_->peers[static_cast<uint32_t>(host_rank)];
         TableEntry entry;
         std::memset(&entry, 0, sizeof(entry));
         entry.len = seg.size;
+        entry.channel_idx = channel_idx;
         if (src_device) {
             entry.dst = peer.imported_base + host_offset;
             entry.src = reinterpret_cast<uint64_t>(local);
@@ -605,25 +707,25 @@ Status DeviceWheel::ExecuteRound(const RoundSegment* segments, uint32_t count,
         indices[host_rank].push_back(i);
     }
 
+    std::vector<TableEntry> entries;
+    std::vector<uint32_t> round_index;
     for (uint32_t r = 0; r < impl_->config.world; ++r) {
-        if (r == impl_->config.rank || tables[r].empty()) {
-            continue;
-        }
-        Status s = impl_->RunPeer(&impl_->peers[r], tables[r], indices[r], failed_index);
-        if (s.IsError()) {
-            return s;
-        }
+        entries.insert(entries.end(), tables[r].begin(), tables[r].end());
+        round_index.insert(round_index.end(), indices[r].begin(), indices[r].end());
     }
-    return Status::Ok();
+    if (entries.empty()) {
+        return Status::Ok();
+    }
+    return impl_->RunRound(entries, round_index, failed_index);
 }
 
-Status DeviceWheel::Impl::RunPeer(Peer* peer, const std::vector<TableEntry>& entries,
-                                  const std::vector<uint32_t>& round_index,
-                                  uint32_t* failed_index)
+Status DeviceWheel::Impl::RunRound(const std::vector<TableEntry>& entries,
+                                   const std::vector<uint32_t>& round_index,
+                                   uint32_t* failed_index)
 {
     const size_t bytes = entries.size() * kSegEntrySize;
-    if (peer->table_capacity < bytes) {
-        uint64_t capacity = peer->table_capacity == 0 ? 1024 : peer->table_capacity;
+    if (table_capacity < bytes) {
+        uint64_t capacity = table_capacity == 0 ? 4096 : table_capacity;
         while (capacity < bytes) {
             capacity *= 2;
         }
@@ -632,34 +734,32 @@ Status DeviceWheel::Impl::RunPeer(Peer* peer, const std::vector<TableEntry>& ent
         if (libs.rt().aclrt_malloc(&fresh, alloc, 0) != 0 || fresh == nullptr) {
             return Status::Error(Code::Enodev, "segment table alloc failed");
         }
-        if (peer->table_buffer != nullptr) {
-            libs.rt().aclrt_free(peer->table_buffer);
+        if (table_buffer != nullptr) {
+            libs.rt().aclrt_free(table_buffer);
         }
-        peer->table_buffer = fresh;
-        peer->table_capacity = capacity;
+        table_buffer = fresh;
+        table_capacity = capacity;
     }
-    if (peer->status_buffer == nullptr) {
-        void* status = nullptr;
-        if (libs.rt().aclrt_malloc(&status, static_cast<size_t>(kStatusSlotSize), 0) != 0 ||
-            status == nullptr) {
+    const size_t status_bytes = static_cast<size_t>(config.block_dim) * kStatusSlotSize;
+    if (status_buffer == nullptr) {
+        if (libs.rt().aclrt_malloc(&status_buffer, status_bytes, 0) != 0 ||
+            status_buffer == nullptr) {
             return Status::Error(Code::Enodev, "status buffer alloc failed");
         }
-        peer->status_buffer = status;
     }
-
-    if (libs.rt().aclrt_memcpy(peer->table_buffer, bytes, entries.data(), bytes, 1) != 0) {
+    if (libs.rt().aclrt_memcpy(table_buffer, bytes, entries.data(), bytes, 1) != 0) {
         return Status::Error(Code::Eio, "segment table upload failed");
     }
-    if (libs.rt().aclrt_memset(peer->status_buffer, static_cast<size_t>(kStatusSlotSize), 0,
-                               static_cast<size_t>(kStatusSlotSize)) != 0) {
+    if (libs.rt().aclrt_memset(status_buffer, status_bytes, 0, status_bytes) != 0) {
         return Status::Error(Code::Eio, "status clear failed");
     }
 
     KernelArgs args;
-    args.segs = reinterpret_cast<uint64_t>(peer->table_buffer);
+    args.segs = reinterpret_cast<uint64_t>(table_buffer);
     args.seg_count = entries.size();
-    args.channel = peer->client_handle;
-    args.status = reinterpret_cast<uint64_t>(peer->status_buffer);
+    args.channels = channel_array;
+    args.channel_count = channel_count;
+    args.status = reinterpret_cast<uint64_t>(status_buffer);
 
     uint8_t buf[512];
     const size_t aligned = (sizeof(KernelArgs) + 7u) & ~static_cast<size_t>(7u);
@@ -682,24 +782,35 @@ Status DeviceWheel::Impl::RunPeer(Peer* peer, const std::vector<TableEntry>& ent
         return Status::Error(Code::Eio, "kernel launch failed");
     }
 
+    std::vector<uint8_t> snapshot(status_bytes);
     const uint64_t deadline = NowMs() + config.link_timeout_ms;
     while (true) {
-        uint64_t phase = 0;
-        if (libs.rt().aclrt_memcpy(&phase, 8, peer->status_buffer, 8, 3) != 0) {
+        if (libs.rt().aclrt_memcpy(snapshot.data(), snapshot.size(), status_buffer,
+                                   snapshot.size(), 3) != 0) {
             return Status::Error(Code::Eio, "status read failed");
         }
-        if ((phase >> 32) == 1) {
-            uint64_t detail[2] = {0, 0};
-            if (libs.rt().aclrt_memcpy(detail, 16,
-                                       static_cast<uint8_t*>(peer->status_buffer) + 8, 16,
-                                       3) != 0) {
-                return Status::Error(Code::Eio, "status detail read failed");
+        bool all_done = true;
+        uint64_t done = 0;
+        uint64_t err = 0;
+        uint64_t failed = 0xFFFFFFFFull;
+        for (uint32_t core = 0; core < config.block_dim; ++core) {
+            const uint64_t* slot = reinterpret_cast<const uint64_t*>(snapshot.data() +
+                                                                     core * kStatusSlotSize);
+            if ((slot[0] >> 32) != 1) {
+                all_done = false;
+                break;
             }
-            const uint64_t err = phase & 0xFFFFFFFFull;
+            done += slot[1];
+            const uint64_t core_err = slot[0] & 0xFFFFFFFFull;
+            if (core_err != 0 && err == 0) {
+                err = core_err;
+                failed = slot[2];
+            }
+        }
+        if (all_done) {
             if (err != 0) {
-                const uint64_t failed_table_index = detail[1];
-                if (failed_index != nullptr && failed_table_index < round_index.size()) {
-                    *failed_index = round_index[static_cast<size_t>(failed_table_index)];
+                if (failed_index != nullptr && failed < round_index.size()) {
+                    *failed_index = round_index[static_cast<size_t>(failed)];
                 }
                 return Status::Error(Code::Eio, "kernel failed err=0x" + std::to_string(err));
             }
@@ -717,30 +828,38 @@ Status DeviceWheel::Shutdown()
     if (!impl_->inited) {
         return Status::Ok();
     }
+    if (impl_->table_buffer != nullptr) {
+        impl_->libs.rt().aclrt_free(impl_->table_buffer);
+        impl_->table_buffer = nullptr;
+        impl_->table_capacity = 0;
+    }
+    if (impl_->status_buffer != nullptr) {
+        impl_->libs.rt().aclrt_free(impl_->status_buffer);
+        impl_->status_buffer = nullptr;
+    }
+#if JSFS_MF_CANN
+    if (impl_->multi_entity != 0) {
+        asc::destroy_multi_channel_handle(impl_->multi_entity);
+        impl_->multi_entity = 0;
+    }
+#else
+    if (!impl_->channel_handles.empty()) {
+        impl_->libs.hcomm().channel_destroy(impl_->channel_handles.data(),
+                                            static_cast<uint32_t>(impl_->channel_handles.size()));
+    }
+    if (impl_->channel_table_buffer != nullptr) {
+        impl_->libs.rt().aclrt_free(impl_->channel_table_buffer);
+        impl_->channel_table_buffer = nullptr;
+    }
+#endif
+    impl_->channel_handles.clear();
+    impl_->peer_channel_idx.clear();
+    impl_->channel_array = 0;
+    impl_->channel_count = 0;
     for (Impl::Peer& peer : impl_->peers) {
-        if (peer.client_handle != 0 || peer.server_handle != 0) {
-            uint64_t handles[2] = {peer.client_handle, peer.server_handle};
-            uint32_t live = 0;
-            if (peer.client_handle != 0) {
-                live += 1;
-            }
-            if (peer.server_handle != 0) {
-                live += 1;
-            }
-            impl_->libs.hcomm().channel_destroy(handles, live);
-        }
-        if (peer.table_buffer != nullptr) {
-            impl_->libs.rt().aclrt_free(peer.table_buffer);
-            peer.table_buffer = nullptr;
-        }
-        if (peer.status_buffer != nullptr) {
-            impl_->libs.rt().aclrt_free(peer.status_buffer);
-            peer.status_buffer = nullptr;
-        }
-        peer.client_handle = 0;
-        peer.server_handle = 0;
         peer.imported_base = 0;
     }
+    impl_->peers.clear();
     if (impl_->arena_mem_handle != nullptr) {
         impl_->libs.hcomm().mem_unreg(impl_->endpoint, impl_->arena_mem_handle);
         impl_->arena_mem_handle = nullptr;

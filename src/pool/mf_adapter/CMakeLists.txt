@@ -15,8 +15,39 @@ target_link_libraries(jsfs_pool_mf PUBLIC jsfs_pool_api)
 if(JSFS_WITH_MF AND DEFINED ENV{ASCEND_HOME_PATH})
   set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
   set(ASCCOMM_INC "${CANN_ROOT}/asc/include/comm_api/aicore")
+  if(EXISTS "${ASCCOMM_INC}/asccomm/asccomm_host.h")
+    set(_CANN_HOST_INC "")
+    foreach(_dir
+        "${CANN_ROOT}/asc/include/comm_api/aicore"
+        "${CANN_ROOT}/asc/include/comm_api"
+        "${CANN_ROOT}/aarch64-linux/pkg_inc"
+        "${CANN_ROOT}/aarch64-linux/include"
+        "${CANN_ROOT}/aarch64-linux/include/hcomm"
+        "${CANN_ROOT}/x86_64-linux/pkg_inc"
+        "${CANN_ROOT}/x86_64-linux/include"
+        "${CANN_ROOT}/x86_64-linux/include/hcomm"
+        "${CANN_ROOT}/include")
+      if(EXISTS "${_dir}")
+        list(APPEND _CANN_HOST_INC "${_dir}")
+      endif()
+    endforeach()
+    target_include_directories(jsfs_pool_mf PRIVATE ${_CANN_HOST_INC})
+    target_compile_definitions(jsfs_pool_mf PRIVATE JSFS_MF_CANN=1)
+    if(EXISTS "${CANN_ROOT}/lib64/libascendcl.so")
+      target_link_libraries(jsfs_pool_mf PRIVATE ${CANN_ROOT}/lib64/libascendcl.so)
+    elseif(EXISTS "${CANN_ROOT}/runtime/lib64/libascendcl.so")
+      target_link_libraries(jsfs_pool_mf PRIVATE ${CANN_ROOT}/runtime/lib64/libascendcl.so)
+    elseif(EXISTS "${CANN_ROOT}/lib64/stub/libascendcl.so")
+      target_link_libraries(jsfs_pool_mf PRIVATE ${CANN_ROOT}/lib64/stub/libascendcl.so)
+    endif()
+  else()
+    target_compile_definitions(jsfs_pool_mf PRIVATE JSFS_MF_CANN=0)
+    message(STATUS "asccomm host headers not found, device wheel keeps dlsym channel path")
+  endif()
+
+  set(ASCCOMM_KERNEL_INC "${CANN_ROOT}/asc/include/comm_api/aicore")
   set(ASCENDC_CMAKE "${CANN_ROOT}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
-  if(EXISTS ${ASCENDC_CMAKE} AND EXISTS "${ASCCOMM_INC}/asccomm/asccomm.h")
+  if(EXISTS ${ASCENDC_CMAKE} AND EXISTS "${ASCCOMM_KERNEL_INC}/asccomm/asccomm.h")
     include(${ASCENDC_CMAKE})
     ascendc_fatbin_library(mf_kernel
       ${CMAKE_CURRENT_SOURCE_DIR}/kernels/mf_batch_simt.cpp
@@ -24,9 +55,13 @@ if(JSFS_WITH_MF AND DEFINED ENV{ASCEND_HOME_PATH})
     if(COMMAND ascendc_include_directories)
       ascendc_include_directories(mf_kernel PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels
+        ${ASCCOMM_KERNEL_INC}
+        ${CANN_ROOT}/include
       )
     endif()
   else()
     message(STATUS "CANN toolchain or asccomm headers not found, mf_batch_simt kernel not built")
   endif()
+else()
+  target_compile_definitions(jsfs_pool_mf PRIVATE JSFS_MF_CANN=0)
 endif()

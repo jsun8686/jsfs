@@ -591,9 +591,11 @@ public:
 **双轮部署形态**：
 
 - host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK 无控制面 bootstrap：读池文件头发现参数（world/dram/hbm），rank 经 `JSFS_RANK` 环境变量指定（默认 1），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）；M5 后由 store_service 替换。
-- 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，每行 32 hex、按 rank 序，思路同 dsa_rmt 的 eid_resolver）。通道为 pair 双通道模型：rank 对 (i,j)，低序侧 CLIENT 高序侧 SERVER，端口/命名按对称公式推导；URMA 读写均由 client 侧句柄单边递交（read_nbi 拉远端 / write_nbi 推远端）。own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达；远端段经 AIV kernel（`mf_batch_copy`：1024-lane 分轮、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}）。
+- 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，每行 32 hex、按 rank 序，思路同 dsa_rmt 的 eid_resolver）。
+- 通道拓扑：单 endpoint（本地 EID，UB_CTP）+ 单 multi-channel 实体（`asc::make_multi_channel_handle`，count = world−1，共享 Jetty；对偶规则 pair (i,j) 低序 CLIENT、高序侧 SERVER，端口/命名对称公式）。组内通道归实体所有、只能经实体使用：kernel 接收实体 device 地址，从 owned 句柄区（实体布局 {24B 头 + remote_info×N + ChannelHandle×N}）原位 GM 读句柄按 channel_idx 路由；host 不回读句柄、不对组内通道做独立操作，销毁统一走 `destroy_multi_channel_handle`。
+- 递交模型：单次 kernel launch 处理整轮混合 peer 段表（段表 32B/段：{dst, src, len, dir, channel_idx}，host 按 peer 排序）；kernel 内按通道分相执行——SIMT 批句柄建立即绑定单通道（"Every lane must pass the same channel"），一个批无法表达混通道轮次，故逐相切换批句柄；相内 1024-lane 并行构造 WQE、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}；own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达。launch 次数由 P（peer 数）摊到 1，commit 仍逐相一次。
 - 设备轮配置项（环境变量）：`JSFS_MF_FATBIN`（fatbin 路径，必填）、`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`（默认 libascendcl.so / libhcomm.so）、`JSFS_DEVICE_ID`（默认取 rank）、`JSFS_MF_BLOCKDIM`（默认 8）、`JSFS_MF_LINK_TIMEOUT_MS`（默认 60000）。
-- 编译矩阵：设备轮 host 代码零 CANN 头依赖（全 dlsym），默认参与编译，无卡环境仅 dlopen 失败返回 ENODEV；`JSFS_WITH_MF=ON` 且存在 `ASCEND_HOME_PATH`（含 asccomm 头）时额外经 ascendc_fatbin_library 编译 kernel。
+- 编译矩阵：设备轮 host 代码默认零 CANN 头依赖（全 dlsym，含无 asccomm 头时的通道 dlsym 回退路径），无卡环境仅 dlopen 失败返回 ENODEV；`JSFS_WITH_MF=ON` 且存在 `ASCEND_HOME_PATH` + asccomm 头时：`JSFS_MF_CANN=1` 激活实体路径（include asccomm/asccomm_host.h，链接 libascendcl）并经 ascendc_fatbin_library 编译 kernel。
 
 **`control/include/control_store.h` / `control/include/cluster.h` / `control/include/lock.h`**：
 
