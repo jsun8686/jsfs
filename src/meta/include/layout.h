@@ -134,6 +134,7 @@ struct SuperblockData {
     uint64_t max_dram_size = 0;
     uint64_t max_hbm_size = 0;
     uint32_t data_op_type = 0;
+    uint32_t world_size = 0;
     uint64_t features = 0;
     uint64_t ro_compat = 0;
 };
@@ -345,6 +346,7 @@ public:
     uint64_t max_dram_size() const;
     uint64_t max_hbm_size() const;
     uint32_t data_op_type() const;
+    uint32_t world_size() const;
     uint64_t features() const;
     uint64_t ro_compat() const;
 

@@ -333,6 +333,7 @@ sequenceDiagram
 | chunk_size / slab_default | u32 / u32 | 数据逻辑块与预取 slab 大小 |
 | max_dram_size / max_hbm_size | u64 / u64 | 单池双窗槽大小（建池参数快照，join 校验一致） |
 | data_op_type | u32 | 池数据面 op 位（如 DEVICE_SCHEDULE\|DEVICE_RDMA） |
+| world_size | u32 | 建池参与进程数快照（statfs 容量计算） |
 | features / ro_compat | u64 / u64 | 可选特性与只读兼容位 |
 | crc32c | u32 | 整记录校验 |
 

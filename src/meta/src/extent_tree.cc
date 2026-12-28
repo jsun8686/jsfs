@@ -15,6 +15,16 @@ void Bump(MetaBuf* buf)
     view.RecomputeCrc();
 }
 
+uint64_t ClampValidLen(uint64_t file_size, uint64_t ext_start, const ExtentRecordView& record)
+{
+    const uint64_t ext_len =
+        std::min<uint64_t>(record.physical_length(), record.chunk_count() * kChunkSize);
+    if (file_size <= ext_start) {
+        return 0;
+    }
+    return std::min(file_size - ext_start, ext_len);
+}
+
 }  // namespace
 
 ExtentTree::ExtentTree(MetaStore* store, MetaAllocator* allocator)
@@ -213,9 +223,16 @@ Status ExtentTree::CommitValid(Gva file, uint64_t size, uint64_t mtime)
     uint8_t* base = buf.data + kOfsInlinePayload;
     for (uint32_t i = 0; i < view.inline_count(); ++i) {
         ExtentRecordView record(base + i * kExtentRecordSize);
+        if (record.state() == kExtentFree || record.state() == kExtentDeleting) {
+            continue;
+        }
         if (record.state() == kExtentAllocated) {
             record.set_state(kExtentCommitted);
         }
+        record.set_valid_kind(kValidRange);
+        record.set_valid_off(0);
+        const uint64_t ext_start = record.logical_start() * kChunkSize;
+        record.set_valid_len(ClampValidLen(size, ext_start, record));
     }
     view.RecomputePayloadCrc();
     Gva page_gva = view.payload_gva();
@@ -229,10 +246,21 @@ Status ExtentTree::CommitValid(Gva file, uint64_t size, uint64_t mtime)
         bool dirty = false;
         for (uint32_t i = 0; i < pv.count(); ++i) {
             ExtentRecordView record(pv.slot(i, kExtentRecordSize));
+            if (record.state() == kExtentFree || record.state() == kExtentDeleting) {
+                continue;
+            }
             if (record.state() == kExtentAllocated) {
                 record.set_state(kExtentCommitted);
                 dirty = true;
             }
+            record.set_valid_kind(kValidRange);
+            record.set_valid_off(0);
+            const uint64_t ext_start = record.logical_start() * kChunkSize;
+            const uint64_t valid = ClampValidLen(size, ext_start, record);
+            if (record.valid_len() != valid) {
+                dirty = true;
+            }
+            record.set_valid_len(valid);
         }
         if (dirty) {
             pv.RecomputeCrc();
@@ -274,7 +302,12 @@ Status ExtentTree::Truncate(Gva file, uint64_t new_size, uint64_t mtime,
             const uint32_t keep = static_cast<uint32_t>(boundary - record.logical_start());
             record.set_chunk_count(keep);
             record.set_physical_length(keep * kChunkSize);
-            record.set_valid_len(keep * kChunkSize);
+        }
+        if (record.state() == kExtentCommitted) {
+            const uint64_t ext_start = record.logical_start() * kChunkSize;
+            record.set_valid_kind(kValidRange);
+            record.set_valid_off(0);
+            record.set_valid_len(ClampValidLen(new_size, ext_start, record));
         }
     }
     view.RecomputePayloadCrc();
@@ -302,8 +335,17 @@ Status ExtentTree::Truncate(Gva file, uint64_t new_size, uint64_t mtime,
                 const uint32_t keep = static_cast<uint32_t>(boundary - record.logical_start());
                 record.set_chunk_count(keep);
                 record.set_physical_length(keep * kChunkSize);
-                record.set_valid_len(keep * kChunkSize);
                 dirty = true;
+            }
+            if (record.state() == kExtentCommitted) {
+                const uint64_t ext_start = record.logical_start() * kChunkSize;
+                const uint64_t valid = ClampValidLen(new_size, ext_start, record);
+                record.set_valid_kind(kValidRange);
+                record.set_valid_off(0);
+                if (record.valid_len() != valid) {
+                    record.set_valid_len(valid);
+                    dirty = true;
+                }
             }
         }
         if (dirty) {

@@ -21,6 +21,7 @@ enum class Code : int32_t {
     Internal = 10,
     Eexists = 11,
     Enoent = 12,
+    Enotdir = 13,
 };
 
 class Status {

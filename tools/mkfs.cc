@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 #include "allocator.h"
 #include "layout.h"
@@ -61,6 +62,14 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "mkfs: pool backend unavailable\n");
         return 1;
     }
+    char pool_path[256];
+    std::snprintf(pool_path, sizeof(pool_path), "%s/jsfs_pool_%016llx", data_dir,
+                  static_cast<unsigned long long>(fsid));
+    ::unlink(pool_path);
+    char locator_path[256];
+    std::snprintf(locator_path, sizeof(locator_path), "%s/jsfs_loc_%016llx", data_dir,
+                  static_cast<unsigned long long>(fsid));
+    ::unlink(locator_path);
     jsfs::pool::PoolConfig config;
     config.fsid = fsid;
     config.world_size = static_cast<uint32_t>(world);
@@ -100,6 +109,20 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "mkfs: root create failed: %s\n", s.message().c_str());
         return 1;
     }
+    {
+        jsfs::meta::MetaBuf buf;
+        jsfs::meta::MetaBlockView view(buf.data);
+        if (store.ReadBlock(root, buf.data).IsError()) {
+            std::fprintf(stderr, "mkfs: root read failed\n");
+            return 1;
+        }
+        view.set_nlink(2);
+        view.RecomputeCrc();
+        if (store.WriteBlock(root, buf.data).IsError()) {
+            std::fprintf(stderr, "mkfs: root write failed\n");
+            return 1;
+        }
+    }
 
     jsfs::meta::SuperblockData data;
     data.fsid = fsid;
@@ -110,6 +133,7 @@ int main(int argc, char** argv)
     data.slab_default = static_cast<uint32_t>(jsfs::meta::MetaAllocator::kSliceSize);
     data.max_dram_size = dram;
     data.max_hbm_size = hbm;
+    data.world_size = static_cast<uint32_t>(world);
     data.data_op_type = 0;
     data.features = 0;
     data.ro_compat = 0;
@@ -138,5 +162,16 @@ int main(int argc, char** argv)
                 static_cast<unsigned long long>(loc.record_a.Value()),
                 static_cast<unsigned long long>(root.Value()),
                 static_cast<unsigned long long>(loaded.root_gen));
+
+    char locator[256];
+    std::snprintf(locator, sizeof(locator), "%s/jsfs_loc_%016llx", data_dir,
+                  static_cast<unsigned long long>(fsid));
+    FILE* fp = std::fopen(locator, "w");
+    if (fp == nullptr) {
+        std::fprintf(stderr, "mkfs: locator write failed: %s\n", locator);
+        return 1;
+    }
+    std::fprintf(fp, "%llx\n", static_cast<unsigned long long>(loc.record_a.Value()));
+    std::fclose(fp);
     return 0;
 }

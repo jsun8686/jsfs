@@ -703,6 +703,11 @@ uint32_t SuperblockView::data_op_type() const
     return GetU32(raw_, kSuperOfsDataOpType);
 }
 
+uint32_t SuperblockView::world_size() const
+{
+    return GetU32(raw_, kSuperOfsDataOpType + 4);
+}
+
 uint64_t SuperblockView::features() const
 {
     return GetU64(raw_, kSuperOfsFeatures);
@@ -727,6 +732,7 @@ void SuperblockView::Store(const SuperblockData& data)
     PutU64(raw_, kSuperOfsMaxDram, data.max_dram_size);
     PutU64(raw_, kSuperOfsMaxHbm, data.max_hbm_size);
     PutU32(raw_, kSuperOfsDataOpType, data.data_op_type);
+    PutU32(raw_, kSuperOfsDataOpType + 4, data.world_size);
     PutU64(raw_, kSuperOfsFeatures, data.features);
     PutU64(raw_, kSuperOfsRoCompat, data.ro_compat);
     PutU32(raw_, kSuperOfsCrc, ComputeCrc());
@@ -744,6 +750,7 @@ void SuperblockView::Load(SuperblockData* out) const
     out->max_dram_size = max_dram_size();
     out->max_hbm_size = max_hbm_size();
     out->data_op_type = data_op_type();
+    out->world_size = world_size();
     out->features = features();
     out->ro_compat = ro_compat();
 }

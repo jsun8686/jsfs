@@ -7,5 +7,16 @@ foreach(name gva layout_codec pool_shm layout superblock meta_access dir_tree ex
   add_test(NAME jsfs.${name} COMMAND test_${name})
 endforeach()
 
+if(TARGET jsfs_daemon)
+  add_executable(it_fuse_posix integration/it_fuse_posix.cc)
+  target_include_directories(it_fuse_posix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+  target_compile_definitions(it_fuse_posix PRIVATE
+    JSFS_DAEMON_PATH="$<TARGET_FILE:jsfs_daemon>"
+    JSFS_MKFS_PATH="$<TARGET_FILE:jsfs_mkfs>"
+  )
+  add_test(NAME jsfs.it_fuse_posix COMMAND it_fuse_posix)
+  set_tests_properties(jsfs.it_fuse_posix PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 add_test(NAME jsfs.mkfs
          COMMAND $<TARGET_FILE:jsfs_mkfs> --fsid 0x1234ABCD --world 4 --dram 268435456)
