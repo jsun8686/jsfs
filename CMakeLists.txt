@@ -21,6 +21,8 @@ endif()
 
 add_subdirectory(src/common)
 add_subdirectory(src/pool)
+add_subdirectory(src/meta)
+add_subdirectory(tools)
 
 if(JSFS_BUILD_TESTS)
   enable_testing()

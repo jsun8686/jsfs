@@ -19,6 +19,8 @@ enum class Code : int32_t {
     Ebusy = 8,
     Einval = 9,
     Internal = 10,
+    Eexists = 11,
+    Enoent = 12,
 };
 
 class Status {

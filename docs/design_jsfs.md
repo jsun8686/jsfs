@@ -321,7 +321,7 @@ sequenceDiagram
 
 #### 4.1.1 Superblock（A/B 双记录，各 4KiB）
 
-位置：rank0 槽偏移 0（A）与 0x1000（B），交替提交，读取时取校验通过且 sequence 较大者。
+位置：专用 slice 偏移 0（A）与 0x1000（B），交替提交，读取时取校验通过且 sequence 较大者；slice GVA 经 bootstrap 定位符（store_service：fsid→superblock GVA）发布，挂载方凭定位符获取。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -362,8 +362,8 @@ sequenceDiagram
 
 **内联载荷区（0x0A0–0xFDF，payload_crc32c 于 0xFE0）**：按 record_type 二选一：
 
-- FILE：`ExtentRecord[61]`（64B/项，覆盖 ≤122MiB；大文件走 payload_gva 指向的 extent 页）
-- DIR：小目录内联 `DirEntry[40]`（96B/项，name≤76B；大目录走目录页树）
+- FILE：`ExtentRecord[61]`（64B/项，覆盖 ≤122MiB；大文件走 payload_gva 指向的 extent 页链，255 条/页）
+- DIR：小目录内联 `DirEntry[40]`（96B/项，name≤67B 内联；长名溢出页为 M3 项）
 - SYMLINK：目标路径（≤3872B）
 
 **probe 三要素 = {generation, sequence, version_field}**，位于头部前 0x70 字节内，远端 probe 为一次 ≤128B 拷贝。
@@ -379,7 +379,8 @@ sequenceDiagram
 | 0x20 | u64 physical_length | 已分配物理长度 |
 | 0x28 | u64 block_generation | 数据块代次（GC/quarantine 用；NPU 计划携带但不用于底座鉴权） |
 | 0x30 | u64 valid_off / u64 valid_len | kind=1 有效区间；kind=2 时 0x30 存 valid_bitmap_gva |
-| 0x40 | u32 crc32c + 12B reserved | |
+
+ExtentRecord 共 64B（0x00–0x3F 纯字段），无每记录 CRC——记录完整性由所在 MetaBlock/页的 payload CRC 覆盖；extent 页每页 255 条。
 
 **有效数据语义**：新分配块未写区域逻辑读零；顺序追加用 valid_length；随机写非连续有效区用 4KiB 粒度 valid bitmap。位图属元数据，open/prepare 阶段转换为 plan 中的"数据段+零段"，NPU 每次读取不再加载位图。
 
@@ -387,11 +388,11 @@ sequenceDiagram
 
 | 部分 | 内容 |
 | --- | --- |
-| 页头（64B） | page_gva、dir_gva、generation、dir_version、entry_count、free_hint、prev/next_leaf_gva、crc32c |
-| 槽区 | 96B/槽 open-addressing：name_hash u64（仅加速定位）、child_gva、child_gen、name_len u16、type u8、name[76]（长名溢出独立名字块页） |
-| B+Tree | 逻辑键 (name_hash, name_bytes)；内部节点存分隔键+child_page_gva；叶链支持 readdir 顺序扫描；查找必须完整比较名称 |
+| 页头（64B） | page_gva、owner_gva、generation、version、count（u32）、first_free（u32）、next/prev_gva、crc32c（页头+槽区整体校验） |
+| 槽区 | 169 槽 × 96B 开放寻址（线性探测）：name_hash u64（仅加速定位）、child_gva、child_gen、name_len u16、type u8、state u8（空/占用/墓碑）、name[68] |
+| 页链 | 目录页按链组织（M2：叶链顺序扫描 + 页内开放寻址；B+Tree 内部索引为 M3 优化项）；readdir 沿链顺序扫描 |
 
-名称限制：单名 ≤255B（溢出块），路径 ≤4096B，拒绝 NUL 与 '/'；`. ` 与 `..` 不作为普通叶项保存。readdir cookie = {dir_version, 叶内位置, 最后 name_hash}；目录版本变化返回 EAGAIN 或重新定位。
+名称限制：单名 ≤67B（M2 实现值；长名溢出页支持 ≤255B 为 M3 项），路径 ≤4096B，拒绝 NUL 与 '/'；`. ` 与 `..` 不作为普通叶项保存。readdir cookie = {dir_version, 页序号, 槽位}；目录版本变化返回 EAGAIN。
 
 #### 4.1.5 slice 所有权子分配器与 quarantine
 
@@ -503,6 +504,8 @@ int32_t jsfs_unlock(jsfs_lock_t *lock);
 | JSFS_EIO | 池读写失败/CRC 错误 | 保留现场；不盲目重试 |
 | JSFS_ETIMEDOUT | stream/池/控制面超时 | 查询完成状态后以同参数重试 |
 | JSFS_EAGAIN | 目录版本变化/readdir cookie 失效 | 重读目录页新 cookie |
+| JSFS_ENOENT | 目录项不存在 | 调用方按未命中处理 |
+| JSFS_EEXISTS | create 目标已存在 | 返回调用方；不重试 |
 | JSFS_ENODEV | NPU/驱动/池 op 不支持 | 部署预检；不自动静默回退 |
 | JSFS_EBUSY | 会话/锁冲突 | 退避后重试 |
 
