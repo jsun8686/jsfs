@@ -11,7 +11,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Debug)
 endif()
 
-option(JSFS_WITH_MF "Enable memfabric ralloc adapter" OFF)
+option(JSFS_WITH_MF "Enable NPU device wheel in mf adapter (requires CANN)" OFF)
 option(JSFS_WITH_NPU "Enable NPU components" OFF)
 option(JSFS_BUILD_TESTS "Build unit tests" ON)
 

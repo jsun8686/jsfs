@@ -7,6 +7,14 @@ foreach(name gva layout_codec pool_shm layout superblock meta_access dir_tree ex
   add_test(NAME jsfs.${name} COMMAND test_${name})
 endforeach()
 
+add_executable(test_mf_pool unit/test_mf_pool.cc)
+target_include_directories(test_mf_pool PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/support
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/pool/mf_adapter
+)
+target_link_libraries(test_mf_pool PRIVATE jsfs_common jsfs_pool)
+add_test(NAME jsfs.mf_pool COMMAND test_mf_pool)
+
 if(TARGET jsfs_daemon)
   add_executable(it_fuse_posix integration/it_fuse_posix.cc)
   target_include_directories(it_fuse_posix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)

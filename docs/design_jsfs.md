@@ -259,7 +259,7 @@ control ┘                     common（横切，无业务依赖）
 | D3 | 缓存模式 | 分层验证：本地块逐次 probe；远端块 TTL-first + 可选后台 probe；控制操作永远重验证；strict 模式逐次 probe |
 | D4 | 单池 | 固定 pool id；`create(maxDramSize, maxHbmSize)` 双窗；回避底座多池搁置问题 |
 | D5 | 元数据格式 | 定长、小端、显式保留字段；所有引用为 GVA；NPU 可直读解析（禁止序列化 C++ 对象内存布局） |
-| D6 | 池解耦 | `IPoolBackend` 内部适配接口 + `DeviceBatchDesc`（与 `smem_ralloc_batch_copy_params_t` 同构的四组数组形状）+ mf/posix_shm 双 adapter；上层不见 mf 头 |
+| D6 | 池解耦 | `IPoolBackend` 内部适配接口 + `DeviceBatchDesc` 四组数组形状 + mf/posix_shm 双 adapter；mf 为自研轻量池（借鉴 memfabric GVA 编址 + dsa_rmt 批量递交机制），上层零底座头依赖 |
 | D7 | 控制面自研 | store_service（KV+lease）+ cluster（成员/leader）+ lock（fencing）+ mesh（失效 hint，best-effort）；正确性链路不经过它们 |
 | D8 | 写协议与崩溃一致性 | prepare→submit→commit 两阶段；无 journal：块内 sequence+CRC、superblock A/B、valid bitmap 兼作数据崩溃标记、重挂载修复扫描 |
 | D9 | inode 地址策略 | inode_id = MetaBlock GVA；V1 inode GVA 永久 quarantine 不复用；数据块安全等待后可复用 |
@@ -569,14 +569,23 @@ public:
 
 **adapter 映射**：
 
-| 接口 | mf_adapter | posix_shm_adapter |
+| 接口 | mf_adapter（自研轻量池，正式交付） | posix_shm_adapter（开发/CI 回归参照） |
 | --- | --- | --- |
-| Join | `smem_ralloc_init` / `smem_ralloc_create`（单池 bootstrap） | /dev/shm 建池，进程号模拟 rank |
-| Allocate | `smem_ralloc_extend_local_mem` / `smem_ralloc_extend_remote_mem` | shm 内 bump 分配（模拟 rank 槽） |
-| GvaToLocalPtr | `smem_ralloc_get_mem_ptr_by_rank` + 槽有效范围校验 | 直接返回本地指针 |
-| Copy / BatchCopy / Wait | `smem_ralloc_copy` / `smem_ralloc_copy_batch` / `smem_ralloc_wait` | memcpy / 循环 memcpy |
-| DeviceBatchCopy | `smem_ralloc_device_copy_batch` | 循环 memcpy 模拟 |
-| Shutdown | `smem_ralloc_uninit` | 资源清理 |
+| Join | 单池文件 create/attach（双带 GVA + rank 槽 + rank 元数据区 + 状态页） | /dev/shm 建池，进程号模拟 rank |
+| Allocate | 池内 per-rank bump 分配（host/device 双窗） | shm 内 bump 分配（模拟 rank 槽） |
+| GvaToLocalPtr | 本地槽直返指针，远端槽拒绝 | 直接返回本地指针 |
+| Copy / BatchCopy | 池文件内段拷贝（任意 rank，host 轮） | memcpy / 循环 memcpy |
+| DeviceBatchCopy | 批量段表引擎（见下） | 循环 memcpy 模拟 |
+| Wait / Shutdown | 状态页 drain / 资源清理 | 资源清理 |
+
+**批量段表引擎**（`DeviceBatchCopy`，四组数组一次递交，借鉴 dsa_rmt 递交机制）：
+
+- **段级校验前置**：递交时一次校验全部段的 GVA 范围/尺寸；错误段整批拒绝（零移动），记录错误码与段号；
+- **分轮发布**：按固定轮大小（1024 段/轮）分轮执行，批量段数无上界；
+- **界护**：在途段数上限（4096）准入门控，超限返回 EAGAIN，`Wait` drain 后放行；
+- **状态页**：池内 per-rank 4KiB 页，记录最近 32 张批量工单（段完成/失败计数、轮次、错误段定位、完成时间戳），submit 与完成解耦，SDK 轮询查询；
+- **指纹短路**：段表指纹（源/目的/尺寸哈希）+ 池代次绑定，重复递交跳过校验与映射重建；
+- **双轮**：host 轮（memcpy，任意 rank 直达，WSL/CI 可验）与设备轮（AIV kernel 单边递交，`JSFS_WITH_MF=ON`）；两轮共用引擎语义与状态页协议，测试用例集同构。
 
 **`control/include/control_store.h` / `control/include/cluster.h` / `control/include/lock.h`**：
 
@@ -872,8 +881,8 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 
 | 项 | 要求 |
 | --- | --- |
-| 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型，以 memfabric 支持的池类型为准）；开发/CI 可无卡（posix_shm_adapter） |
-| 底座 | memfabric_hybrid（用户安装部署；JSFS_WITH_MF=ON 时链接 libmf_smem，仅链接期检查，不感知 CANN 版本） |
+| 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型）；开发/CI 可无卡（host 轮/posix_shm_adapter） |
+| 底座 | 自研轻量池 mf_adapter：host 轮零外部依赖；设备轮 JSFS_WITH_MF=ON（libascendcl/libhcomm，CANN ≥ 9.2.1 asccomm 头，仅真机环境编译） |
 | CANN | 仅可选目标编译期需要（npu/、examples/aicore_operator、npu_it）；公开头零 CANN 依赖 |
 | FUSE | libfuse3（lowlevel API） |
 | 构建 | CMake ≥ 3.20；C++20；protobuf；pybind11（python wheel）；gtest |
@@ -906,7 +915,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | M1 池抽象与寻址（~2w） | `IPoolBackend` + posix_shm_adapter + `common`（Gva/Status/codec）；GVA→ptr/copy 原语 | 单测全绿；多进程"伪池"共享读写打通 |
 | M2 元数据子系统（~3w） | superblock/metablock/dir_tree/extent_tree/allocator/repair_scan；mkfs 工具 | 字节布局对照模型测试；多进程目录树共享；quarantine/ABA 用例通过 |
 | M3 FUSE daemon（~3w） | fuse_ops 全集 + inode_cache（分层验证）+ data_host 回退 + session | POSIX 子集集成测试；分层验证/TTL/strict 行为符合 §4.3.1 |
-| M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter（device_copy_batch 接入） | mock 全链路通过；mf_adapter 在目标池上跑通 extend/copy/device_copy |
+| M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter 轻量池（GVA 编址 + 批量段表引擎：host 轮 + AIV 设备轮） | mock 全链路通过（含 daemon↔SDK 互操作）；引擎语义用例集 host 轮全绿；设备轮真机跑通同构用例 |
 | M5 控制面与 Python（~2w） | store_service/cluster/lock/mesh；pybind11 wheel；分布式锁 API | 锁/成员/失效 hint 集成测试；降级模式验证；python 示例通过 |
 | M6 真机实测与长稳（~2w） | npu_it 全套；性能三口径基线；部署手册（script/deploy） | 发布准入（§8.4）全部满足 |
 

@@ -18,8 +18,8 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 include/jsfs.h          唯一对外 C 头（M3）
 src/common              Gva/Status/layout_codec/log
 src/pool                pool_backend.h/pool_registry.h（内部适配接口）
-  ├ posix_shm_adapter   /dev/shm 模拟池（M1）
-  └ mf_adapter          memfabric ralloc（M4，JSFS_WITH_MF=ON）
+  ├ posix_shm_adapter   /dev/shm 模拟池（开发/CI 回归参照）
+  └ mf_adapter          自研轻量池：GVA 双带 + 批量段表引擎（host 轮默认编译；AIV 设备轮 JSFS_WITH_MF=ON）
 src/meta                池内权威元数据（M2）
 src/control             自研控制面（M5）
 src/daemon              FUSE daemon（M3）
