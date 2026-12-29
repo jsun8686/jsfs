@@ -7,7 +7,6 @@ add_library(jsfs_control STATIC
   src/store_client.cc
   src/cluster.cc
   src/lock.cc
-  src/mesh.cc
   store_service/kv_lease.cc
   store_service/store_service.cc
 )

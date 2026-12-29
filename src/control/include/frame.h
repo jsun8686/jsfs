@@ -24,8 +24,6 @@ constexpr uint16_t kOpWatch = 0x0008;
 constexpr uint16_t kOpUnwatch = 0x0009;
 constexpr uint16_t kOpEvent = 0x000A;
 constexpr uint16_t kOpScan = 0x000B;
-constexpr uint16_t kOpMeshSub = 0x0101;
-constexpr uint16_t kOpMeshMsg = 0x0102;
 
 constexpr uint32_t kProtoOk = 0;
 constexpr uint32_t kProtoMismatch = 1;

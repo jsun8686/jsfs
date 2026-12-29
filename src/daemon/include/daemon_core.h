@@ -10,6 +10,7 @@
 #include "meta_access.h"
 #include "pool_registry.h"
 #include "status.h"
+#include "store_client.h"
 #include "superblock.h"
 
 namespace jsfs::daemon {
@@ -25,6 +26,7 @@ struct DaemonConfig {
     uint64_t max_hbm_size = 0;
     std::string backend_name = "mf";
     std::string data_dir = "/dev/shm";
+    uint64_t super_record_a = 0;
     uint64_t ttl_ms = 1000;
     uint64_t negative_ttl_ms = 250;
     bool strict = false;
@@ -59,6 +61,10 @@ public:
     void set_data_notifier(std::function<void(uint64_t)> notifier);
     void NotifyDataChanged(uint64_t ino_value);
 
+    void set_control_store(control::StoreClient* store);
+    control::StoreClient* control_store() const;
+    uint64_t fsid() const;
+
 private:
     DaemonCore() = default;
     Status Init(const DaemonConfig& config);
@@ -74,6 +80,7 @@ private:
     meta::SuperblockData super_;
     Gva root_;
     std::function<void(uint64_t)> data_notifier_;
+    control::StoreClient* control_store_ = nullptr;
 };
 
 Status LocatorPath(const DaemonConfig& config, std::string* out);

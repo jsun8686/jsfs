@@ -29,12 +29,8 @@ extern "C" {
 #define JSFS_OPEN_WRITE 0x2u
 #define JSFS_OPEN_STRICT 0x4u
 
-#define JSFS_LOCK_SHARED 1u
-#define JSFS_LOCK_EX 2u
-
 typedef uint64_t jsfs_ino_t;
 typedef struct jsfs_file jsfs_file_t;
-typedef struct jsfs_lock jsfs_lock_t;
 
 typedef struct {
     uint32_t struct_size;
@@ -76,8 +72,6 @@ int32_t jsfs_submit(jsfs_file_t* file, const jsfs_io_batch_t* batch, void* strea
 int32_t jsfs_prepare_write(jsfs_file_t* file, uint64_t offset, uint64_t length);
 int32_t jsfs_commit(jsfs_file_t* file, uint32_t flags);
 int32_t jsfs_refresh(jsfs_file_t* file, uint64_t expected_layout);
-int32_t jsfs_lock(jsfs_file_t* file, uint32_t mode, uint32_t ttl_ms, jsfs_lock_t** out);
-int32_t jsfs_unlock(jsfs_lock_t* lock);
 
 #ifdef __cplusplus
 }

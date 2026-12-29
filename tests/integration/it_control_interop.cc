@@ -1,5 +1,6 @@
 #include "jsfs_test.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -8,6 +9,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -52,7 +55,7 @@ int RunCommand(const std::string& program, const std::vector<std::string>& args)
 }
 
 bool SpawnDaemon(uint64_t fsid, const std::string& store_addr, const std::string& mountpoint,
-                 pid_t* out)
+                 uint32_t rank, pid_t* out)
 {
     const pid_t pid = fork();
     if (pid < 0) {
@@ -60,11 +63,14 @@ bool SpawnDaemon(uint64_t fsid, const std::string& store_addr, const std::string
     }
     if (pid == 0) {
         std::vector<char*> argv;
+        std::string rank_arg = std::to_string(rank);
         argv.push_back(const_cast<char*>("jsfs_daemon"));
         argv.push_back(const_cast<char*>("--mount"));
         argv.push_back(const_cast<char*>(mountpoint.c_str()));
         argv.push_back(const_cast<char*>("--fsid"));
         argv.push_back(const_cast<char*>(FsidArg(fsid).c_str()));
+        argv.push_back(const_cast<char*>("--rank"));
+        argv.push_back(const_cast<char*>(rank_arg.c_str()));
         argv.push_back(const_cast<char*>("--hbm"));
         argv.push_back(const_cast<char*>("268435456"));
         argv.push_back(const_cast<char*>("--store"));
@@ -203,7 +209,7 @@ JSFS_TEST(control_interop_bootstrap_and_inval)
                   0);
 
     pid_t daemon_pid = -1;
-    JSFS_CHECK(SpawnDaemon(fsid, store_addr, m0, &daemon_pid));
+    JSFS_CHECK(SpawnDaemon(fsid, store_addr, m0, 0, &daemon_pid));
     JSFS_CHECK(WaitMountReady(m0));
 
     ::setenv("JSFS_RANK", "1", 1);
@@ -255,32 +261,6 @@ JSFS_TEST(control_interop_bootstrap_and_inval)
         JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
     }
 
-    {
-        jsfs_file_t* file = nullptr;
-        JSFS_CHECK_EQ(jsfs_open("/inval.bin", JSFS_OPEN_READ | JSFS_OPEN_WRITE, nullptr, &file),
-                      JSFS_OK);
-
-        jsfs_file_t* same = nullptr;
-        JSFS_CHECK_EQ(jsfs_open("/inval.bin", JSFS_OPEN_READ, nullptr, &same), JSFS_OK);
-
-        jsfs_lock_t* lock = nullptr;
-        JSFS_CHECK_EQ(jsfs_lock(file, JSFS_LOCK_EX, 5000, &lock), JSFS_OK);
-
-        jsfs_lock_t* rival = nullptr;
-        JSFS_CHECK_EQ(jsfs_lock(same, JSFS_LOCK_EX, 5000, &rival), JSFS_EBUSY);
-
-        JSFS_CHECK_EQ(jsfs_lock(file, JSFS_LOCK_SHARED, 5000, &rival), JSFS_EINVAL);
-
-        JSFS_CHECK_EQ(jsfs_unlock(lock), JSFS_OK);
-
-        jsfs_lock_t* again = nullptr;
-        JSFS_CHECK_EQ(jsfs_lock(same, JSFS_LOCK_EX, 5000, &again), JSFS_OK);
-        JSFS_CHECK_EQ(jsfs_unlock(again), JSFS_OK);
-
-        JSFS_CHECK_EQ(jsfs_close(same, 0), JSFS_OK);
-        JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
-    }
-
     jsfs_uninit();
     ::unsetenv("JSFS_RANK");
     StopDaemon(daemon_pid);
@@ -311,6 +291,160 @@ JSFS_TEST(control_interop_store_required)
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_ENOENT);
 
     store.Stop();
+}
+
+namespace {
+
+std::vector<std::string> ListDir(const std::string& path)
+{
+    std::vector<std::string> names;
+    DIR* dir = ::opendir(path.c_str());
+    if (dir == nullptr) {
+        return names;
+    }
+    struct dirent* item = nullptr;
+    while ((item = ::readdir(dir)) != nullptr) {
+        const std::string name = item->d_name;
+        if (name != "." && name != "..") {
+            names.push_back(name);
+        }
+    }
+    ::closedir(dir);
+    return names;
+}
+
+bool WaitDirHas(const std::string& path, const std::vector<std::string>& expect, uint64_t deadline_ms)
+{
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const std::vector<std::string> names = ListDir(path);
+        bool all = true;
+        for (const std::string& want : expect) {
+            if (std::find(names.begin(), names.end(), want) == names.end()) {
+                all = false;
+                break;
+            }
+        }
+        if (all) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+}
+
+}  // namespace
+
+JSFS_TEST(control_interop_dual_daemon_meta_mutex)
+{
+    if (access("/dev/fuse", R_OK | W_OK) != 0) {
+        std::printf("SKIP no /dev/fuse available\n");
+        std::exit(77);
+    }
+    if (access(JSFS_MKFS_PATH, X_OK) != 0 || access(JSFS_DAEMON_PATH, X_OK) != 0) {
+        std::printf("SKIP daemon tools unavailable\n");
+        std::exit(77);
+    }
+
+    jsfs::control::StoreService store;
+    JSFS_CHECK(store.Start("127.0.0.1", 0).IsOk());
+    const std::string store_addr = StoreAddr(store.port());
+
+    const uint64_t fsid = (static_cast<uint64_t>(::getpid()) << 32) ^
+                          static_cast<uint64_t>(::time(nullptr)) ^ 0x5A5A5A5Aull;
+    char base[128];
+    std::snprintf(base, sizeof(base), "/tmp/jsfs_it4_%d", static_cast<int>(::getpid()));
+    const std::string m0 = std::string(base) + "_m0";
+    const std::string m1 = std::string(base) + "_m1";
+    ::mkdir(m0.c_str(), 0755);
+    ::mkdir(m1.c_str(), 0755);
+
+    JSFS_CHECK_EQ(RunCommand(JSFS_MKFS_PATH,
+                             {"--fsid", FsidArg(fsid), "--world", "4", "--dram", "536870912",
+                              "--hbm", "268435456", "--store", store_addr}),
+                  0);
+
+    pid_t daemon0 = -1;
+    pid_t daemon1 = -1;
+    JSFS_CHECK(SpawnDaemon(fsid, store_addr, m0, 0, &daemon0));
+    JSFS_CHECK(SpawnDaemon(fsid, store_addr, m1, 1, &daemon1));
+    JSFS_CHECK(WaitMountReady(m0));
+    JSFS_CHECK(WaitMountReady(m1));
+
+    constexpr int kNames = 20;
+    std::atomic<int> ready(0);
+    std::atomic<int> go(0);
+    std::vector<int> rc0(kNames, -1);
+    std::vector<int> err0(kNames, 0);
+    std::vector<int> rc1(kNames, -1);
+    std::vector<int> err1(kNames, 0);
+
+    auto worker = [&ready, &go](const std::string& mountpoint, std::vector<int>* rc,
+                                std::vector<int>* err) {
+        ready.fetch_add(1);
+        while (go.load() == 0) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kNames; ++i) {
+            const std::string path = mountpoint + "/d" + std::to_string(i);
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                (*rc)[i] = ::mkdir(path.c_str(), 0755);
+                (*err)[i] = errno;
+                if ((*rc)[i] == 0 || (*err)[i] != EAGAIN) {
+                    break;
+                }
+                usleep(5000);
+            }
+        }
+    };
+
+    std::thread side0(worker, m0, &rc0, &err0);
+    std::thread side1(worker, m1, &rc1, &err1);
+    while (ready.load() < 2) {
+        usleep(1000);
+    }
+    go.store(1);
+    side0.join();
+    side1.join();
+
+    for (int i = 0; i < kNames; ++i) {
+        const bool ok0 = rc0[i] == 0;
+        const bool ok1 = rc1[i] == 0;
+        JSFS_CHECK(ok0 != ok1);
+        if (ok0) {
+            JSFS_CHECK_EQ(err1[i], EEXIST);
+        } else {
+            JSFS_CHECK_EQ(err0[i], EEXIST);
+        }
+    }
+
+    std::vector<std::string> expect;
+    for (int i = 0; i < kNames; ++i) {
+        expect.push_back("d" + std::to_string(i));
+    }
+    JSFS_CHECK(WaitDirHas(m0, expect, 8000));
+    JSFS_CHECK(WaitDirHas(m1, expect, 8000));
+
+    StopDaemon(daemon1);
+    StopDaemon(daemon0);
+    store.Stop();
+
+    for (int i = 0; i < kNames; ++i) {
+        const std::string path = m0 + "/d" + std::to_string(i);
+        ::rmdir(path.c_str());
+    }
+    ::rmdir(m1.c_str());
+    ::rmdir(m0.c_str());
+
+    char locator[128];
+    std::snprintf(locator, sizeof(locator), "/dev/shm/jsfs_loc_%016llx",
+                  static_cast<unsigned long long>(fsid));
+    ::unlink(locator);
+    char pool[128];
+    std::snprintf(pool, sizeof(pool), "/dev/shm/jsfs_pool_%016llx",
+                  static_cast<unsigned long long>(fsid));
+    ::unlink(pool);
 }
 
 JSFS_TEST_MAIN()

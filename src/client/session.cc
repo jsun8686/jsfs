@@ -107,12 +107,14 @@ Status Session::BindControlStore()
     char key[48];
     std::snprintf(key, sizeof(key), "pool:%016llx",
                   static_cast<unsigned long long>(config_.fsid));
-    std::string data_dir;
-    if (control_store_->Get(key, &data_dir).IsError()) {
+    std::string record;
+    if (control_store_->Get(key, &record).IsError()) {
         control_store_->Close();
         control_store_.reset();
         return Status::Error(Code::Enoent, "pool record missing in control store");
     }
+    const size_t sep = record.find('|');
+    const std::string data_dir = sep == std::string::npos ? record : record.substr(0, sep);
     if (!data_dir.empty()) {
         config_.data_dir = data_dir;
     }

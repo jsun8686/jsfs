@@ -43,11 +43,6 @@ target_include_directories(test_control_lock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(test_control_lock PRIVATE jsfs_control)
 add_test(NAME jsfs.control_lock COMMAND test_control_lock)
 
-add_executable(test_control_mesh unit/test_control_mesh.cc)
-target_include_directories(test_control_mesh PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
-target_link_libraries(test_control_mesh PRIVATE jsfs_control)
-add_test(NAME jsfs.control_mesh COMMAND test_control_mesh)
-
 add_executable(test_eid_conf unit/test_eid_conf.cc)
 target_include_directories(test_eid_conf PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/support

@@ -10,6 +10,7 @@
 #include "daemon_core.h"
 #include "fuse_ops.h"
 #include "invalidator.h"
+#include "store_client.h"
 
 namespace {
 
@@ -48,7 +49,6 @@ int main(int argc, char** argv)
     const char* mountpoint = nullptr;
     std::string store_host;
     uint16_t store_port = 0;
-    int32_t mesh_port = -1;
     for (int i = 1; i + 1 < argc; ++i) {
         uint64_t value = 0;
         if (std::strcmp(argv[i], "--mount") == 0) {
@@ -77,9 +77,6 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "jsfs_daemon: invalid store address: %s\n", argv[i + 1]);
                 return 2;
             }
-        } else if (std::strcmp(argv[i], "--mesh-port") == 0 &&
-                   ParseUint64(argv[i + 1], &value)) {
-            mesh_port = static_cast<int32_t>(value);
         }
     }
     for (int i = 1; i < argc; ++i) {
@@ -91,9 +88,40 @@ int main(int argc, char** argv)
         std::fprintf(stderr,
                      "usage: jsfs_daemon --mount <dir> --fsid <id> [--rank N] [--world N] "
                      "[--dram bytes] [--ttl-ms N] [--neg-ttl-ms N] [--strict] "
-                     "[--data-dir path] [--backend name] [--store host:port] "
-                     "[--mesh-port N]\n");
+                     "[--data-dir path] [--backend name] [--store host:port]\n");
         return 2;
+    }
+
+    if (store_port != 0) {
+        jsfs::control::StoreClient probe;
+        jsfs::Status boot = probe.Connect(store_host, store_port);
+        if (boot.IsError()) {
+            std::fprintf(stderr, "jsfs_daemon: store connect failed: %s\n",
+                         boot.message().c_str());
+            return 1;
+        }
+        char pool_key[48];
+        std::snprintf(pool_key, sizeof(pool_key), "pool:%016llx",
+                      static_cast<unsigned long long>(config.fsid));
+        std::string record;
+        boot = probe.Get(pool_key, &record);
+        if (boot.IsError()) {
+            std::fprintf(stderr, "jsfs_daemon: pool record missing: %s\n",
+                         boot.message().c_str());
+            return 1;
+        }
+        probe.Close();
+        const size_t sep = record.find('|');
+        if (sep == std::string::npos) {
+            std::fprintf(stderr, "jsfs_daemon: pool record malformed\n");
+            return 1;
+        }
+        config.data_dir = record.substr(0, sep);
+        config.super_record_a = std::strtoull(record.substr(sep + 1).c_str(), nullptr, 16);
+        if (config.super_record_a == 0) {
+            std::fprintf(stderr, "jsfs_daemon: pool record super invalid\n");
+            return 1;
+        }
     }
 
     std::unique_ptr<jsfs::daemon::DaemonCore> core;
@@ -131,7 +159,7 @@ int main(int argc, char** argv)
 
     jsfs::daemon::Invalidator invalidator;
     if (store_port != 0) {
-        s = invalidator.Start(session, config.fsid, store_host, store_port, mesh_port);
+        s = invalidator.Start(session, config.fsid, store_host, store_port);
         if (s.IsError()) {
             std::fprintf(stderr, "jsfs_daemon: invalidator start failed: %s\n",
                          s.message().c_str());
@@ -141,7 +169,8 @@ int main(int argc, char** argv)
             return 1;
         }
         core->set_data_notifier(
-            [&invalidator](uint64_t ino_value) { invalidator.Publish(ino_value); });
+            [&invalidator](uint64_t ino_value) { invalidator.EnqueueInval(ino_value); });
+        core->set_control_store(invalidator.store());
         std::fprintf(stderr, "jsfs_daemon: invalidator enabled store=%s:%u\n",
                      store_host.c_str(), static_cast<unsigned>(store_port));
     }

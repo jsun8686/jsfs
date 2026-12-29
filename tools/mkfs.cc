@@ -220,7 +220,10 @@ int main(int argc, char** argv)
         char pool_key[48];
         std::snprintf(pool_key, sizeof(pool_key), "pool:%016llx",
                       static_cast<unsigned long long>(fsid));
-        store_status = store_client.Set(pool_key, data_dir);
+        char pool_value[320];
+        std::snprintf(pool_value, sizeof(pool_value), "%s|%llx", data_dir,
+                      static_cast<unsigned long long>(loc.record_a.Value()));
+        store_status = store_client.Set(pool_key, pool_value);
         if (store_status.IsError()) {
             std::fprintf(stderr, "mkfs: store register failed: %s\n",
                          store_status.message().c_str());

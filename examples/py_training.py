@@ -22,20 +22,6 @@ data = f.read(offset, len(payload))
 assert data == payload, "read mismatch"
 f.close()
 
-f = jsfs.open("/train.bin", "rw")
-g = jsfs.open("/train.bin", "rw")
-lock = f.lock("ex", 5000)
-try:
-    g.lock("ex", 5000)
-    raise AssertionError("second lock must fail")
-except RuntimeError:
-    pass
-lock.release()
-lock2 = g.lock("ex", 5000)
-lock2.release()
-f.close()
-g.close()
-
 jsfs.uninit()
 print("py_training ok")
 sys.exit(0)

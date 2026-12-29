@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,12 +16,18 @@
 #include "data_host.h"
 #include "inode_cache.h"
 #include "layout.h"
+#include "lock.h"
+#include "store_client.h"
 
 namespace jsfs::daemon {
 
 namespace {
 
 constexpr uint32_t kNameMax = meta::kNameInlineMax;
+constexpr uint32_t kMetaLockRetries = 40;
+constexpr uint32_t kMetaLockRetryBaseUs = 1000;
+constexpr uint32_t kMetaLockRetryJitterUs = 7000;
+constexpr uint32_t kMetaLockTtlMs = 5000;
 
 uint64_t NowMs()
 {
@@ -193,6 +200,51 @@ Status CheckDirWrite(const AttrSummary& dir, const fuse_ctx* ctx)
     return Status::Ok();
 }
 
+class MetaLockGuard {
+public:
+    MetaLockGuard(DaemonCore* core, Gva ino) : store_(core->control_store())
+    {
+        if (store_ == nullptr) {
+            return;
+        }
+        control::LockService locks(store_);
+        for (uint32_t attempt = 0; attempt < kMetaLockRetries; ++attempt) {
+            Status s = locks.Acquire(core->fsid(), ino.Value(), control::LockMode::Excl,
+                                     kMetaLockTtlMs, &handle_);
+            if (s.IsOk()) {
+                return;
+            }
+            if (s.code() != Code::Ebusy) {
+                status_ = s;
+                return;
+            }
+            usleep(kMetaLockRetryBaseUs + (attempt * 137u) % kMetaLockRetryJitterUs);
+        }
+        status_ = Status::Error(Code::Eagain, "meta lock busy");
+    }
+
+    ~MetaLockGuard()
+    {
+        if (handle_ != nullptr) {
+            control::LockService locks(store_);
+            (void)locks.Release(std::move(handle_));
+        }
+    }
+
+    MetaLockGuard(const MetaLockGuard&) = delete;
+    MetaLockGuard& operator=(const MetaLockGuard&) = delete;
+
+    const Status& status() const
+    {
+        return status_;
+    }
+
+private:
+    control::StoreClient* store_ = nullptr;
+    std::unique_ptr<control::LockHandle> handle_;
+    Status status_;
+};
+
 Status BumpParentNlink(DaemonCore* core, Gva dir, int delta)
 {
     meta::MetaBuf buf;
@@ -311,6 +363,11 @@ void JsSetattr(fuse_req_t req, fuse_ino_t ino, struct stat* attr, int to_set,
     (void)fi;
     auto* core = static_cast<DaemonCore*>(fuse_req_userdata(req));
     const Gva gva = core->ResolveIno(ino);
+    MetaLockGuard lock(core, gva);
+    if (lock.status().IsError()) {
+        ReplyErr(req, lock.status());
+        return;
+    }
     if ((to_set & FUSE_SET_ATTR_SIZE) != 0) {
         Status s = core->data()->Truncate(gva, static_cast<uint64_t>(attr->st_size), NowMs(),
                                           core->DataQuarantineMs());
@@ -371,6 +428,10 @@ Status CreateChild(DaemonCore* core, fuse_req_t req, fuse_ino_t parent, const ch
 {
     const fuse_ctx* ctx = fuse_req_ctx(req);
     const Gva dir = core->ResolveIno(parent);
+    MetaLockGuard lock(core, dir);
+    if (lock.status().IsError()) {
+        return lock.status();
+    }
     AttrSummary dir_attr;
     bool from_cache = false;
     Status s = core->cache()->GetAttr(dir, &dir_attr, &from_cache);
@@ -509,6 +570,11 @@ void JsUnlink(fuse_req_t req, fuse_ino_t parent, const char* name)
 {
     auto* core = static_cast<DaemonCore*>(fuse_req_userdata(req));
     const Gva dir = core->ResolveIno(parent);
+    MetaLockGuard lock(core, dir);
+    if (lock.status().IsError()) {
+        ReplyErr(req, lock.status());
+        return;
+    }
     meta::DirEntryModel entry;
     Status s = core->dir_tree()->Lookup(dir, name, &entry);
     if (s.IsError()) {
@@ -544,6 +610,11 @@ void JsRmdir(fuse_req_t req, fuse_ino_t parent, const char* name)
 {
     auto* core = static_cast<DaemonCore*>(fuse_req_userdata(req));
     const Gva dir = core->ResolveIno(parent);
+    MetaLockGuard lock(core, dir);
+    if (lock.status().IsError()) {
+        ReplyErr(req, lock.status());
+        return;
+    }
     meta::DirEntryModel entry;
     Status s = core->dir_tree()->Lookup(dir, name, &entry);
     if (s.IsError()) {
@@ -668,6 +739,21 @@ void JsRename(fuse_req_t req, fuse_ino_t parent, const char* name, fuse_ino_t ne
     }
     const Gva old_dir = core->ResolveIno(parent);
     const Gva new_dir = core->ResolveIno(newparent);
+    const Gva lock_first = old_dir.Value() <= new_dir.Value() ? old_dir : new_dir;
+    const Gva lock_second = old_dir.Value() <= new_dir.Value() ? new_dir : old_dir;
+    MetaLockGuard lock_a(core, lock_first);
+    if (lock_a.status().IsError()) {
+        ReplyErr(req, lock_a.status());
+        return;
+    }
+    std::unique_ptr<MetaLockGuard> lock_b;
+    if (lock_second != lock_first) {
+        lock_b.reset(new MetaLockGuard(core, lock_second));
+        if (lock_b->status().IsError()) {
+            ReplyErr(req, lock_b->status());
+            return;
+        }
+    }
     meta::DirEntryModel old_entry;
     Status s = core->dir_tree()->Lookup(old_dir, name, &old_entry);
     if (s.IsError()) {

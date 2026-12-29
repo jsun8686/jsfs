@@ -38,51 +38,6 @@ jsfs::pool::LocalView ArenaView(jsfs::client::Session* session, uint64_t dva)
     return view;
 }
 
-class PyLock {
-public:
-    explicit PyLock(jsfs_lock_t* handle) : handle_(handle) {}
-
-    PyLock(PyLock&& other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
-
-    PyLock& operator=(PyLock&& other) noexcept
-    {
-        if (this != &other) {
-            if (handle_ != nullptr) {
-                jsfs_unlock(handle_);
-            }
-            handle_ = other.handle_;
-            other.handle_ = nullptr;
-        }
-        return *this;
-    }
-
-    PyLock(const PyLock&) = delete;
-    PyLock& operator=(const PyLock&) = delete;
-
-    ~PyLock()
-    {
-        if (handle_ != nullptr) {
-            jsfs_unlock(handle_);
-            handle_ = nullptr;
-        }
-    }
-
-    void Release()
-    {
-        if (handle_ == nullptr) {
-            throw std::runtime_error("lock already released");
-        }
-        const int32_t rc = jsfs_unlock(handle_);
-        handle_ = nullptr;
-        if (rc != JSFS_OK) {
-            throw std::runtime_error(ErrText(rc));
-        }
-    }
-
-private:
-    jsfs_lock_t* handle_ = nullptr;
-};
-
 class PyFile {
 public:
     explicit PyFile(jsfs_file_t* file) : file_(file) {}
@@ -197,28 +152,6 @@ public:
         }
     }
 
-    PyLock Lock(const std::string& mode, uint32_t ttl_ms)
-    {
-        if (file_ == nullptr) {
-            throw std::runtime_error("file already closed");
-        }
-        uint32_t flag = 0;
-        if (mode == "ex") {
-            flag = JSFS_LOCK_EX;
-        } else if (mode == "shared") {
-            flag = JSFS_LOCK_SHARED;
-        } else {
-            throw std::invalid_argument("mode must be 'ex' or 'shared'");
-        }
-        jsfs_lock_t* handle = nullptr;
-        const int32_t rc = jsfs_lock(file_, flag, ttl_ms, &handle);
-        if (rc != JSFS_OK) {
-            throw std::runtime_error("lock failed: " + ErrText(rc));
-        }
-        PyLock lock(handle);
-        return lock;
-    }
-
     void Close()
     {
         if (file_ == nullptr) {
@@ -300,8 +233,5 @@ PYBIND11_MODULE(jsfs, m)
         .def("read", &PyFile::Read, py::arg("offset"), py::arg("size"))
         .def("write", &PyFile::Write, py::arg("offset"), py::arg("data"))
         .def("refresh", &PyFile::Refresh, py::arg("expected") = 0)
-        .def("lock", &PyFile::Lock, py::arg("mode"), py::arg("ttl_ms") = 10000)
         .def("close", &PyFile::Close);
-
-    py::class_<PyLock>(m, "Lock").def("release", &PyLock::Release);
 }

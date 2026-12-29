@@ -35,7 +35,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 | 元数据 | 池内 Superblock/MetaBlock/目录页/extent 表/slice 分配器/quarantine | 中心元数据服务（MDS）、journal、分片迁移 |
 | 数据面 | NPU 直驱（统一设备批量拷贝接口）、Host FUSE 回退 | Host 侧 USRBIO shm ring、数据副本/纠删 |
 | 池 | 单 ralloc 池（HOST 窗 + 可选 DEVICE 窗），`IPoolBackend` 抽象 | 多池协同、池级持久化、NVMe 分层（后续版本） |
-| 控制面 | 自研 store_service（KV+lease）、集群成员/leader、咨询式分布式锁、失效 hint mesh | 强一致分布式文件锁、租户隔离 |
+| 控制面 | 自研 store_service（KV+lease）、集群成员/leader、daemon 元数据写锁、store watch 失效链路 | 强一致分布式文件锁、租户隔离 |
 | 可靠性 | 块 CRC + superblock A/B + 重挂载修复扫描；valid bitmap 兼作数据崩溃标记 | 掉电持久化（池为易失介质，由上层负责） |
 | 接口 | C 单头（`include/jsfs.h`）+ Python wheel（`python/`） | 其他语言绑定 |
 
@@ -78,13 +78,13 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 | ID | 用户约束 | 设计应对 |
 | --- | --- | --- |
 | C1 | 跨多卡多节点共享统一命名空间 | 单池 GVA 全组一致；目录页/extent 全 GVA 引用，任意节点可寻址 |
-| C2 | 同一文件/目录同一时刻单操作者（应用契约），可选分布式锁 | 正确性按契约设计；提供咨询式锁（CAS+lease+fencing）由应用主动调用 |
+| C2 | 同一文件同一时刻单写者（应用契约）；目录级跨 daemon 互斥由元数据写锁防护 | 正确性按契约设计（文件读写不加锁）；目录互斥经 lease+fencing 由 daemon 内部调用 |
 | C3 | 元数据权威在池内、无中心服务 | MetaBlock 即权威；更新=直接写池内块；无 journal、无 RPC |
 | C4 | daemon 可保留缓存但须注意时效性 | 分层验证：本地块逐次 probe（免费）；远端块 TTL-first + 可选后台 probe；控制操作永远重验证；strict 模式可选 |
 | C5 | ralloc 单池 | FS 固定 pool id，`create(maxDram, maxHbm)` 双窗一次建齐；规避多池搁置问题 |
 | C6 | 元数据全 GVA 引用、NPU 可直读解析 | 定长小端字节布局、无 Host 指针字段、无序列化框架 |
 | C7 | FS 与内存池解耦 | `IPoolBackend` 内部适配接口；mf_adapter/posix_shm_adapter 双实现；上层代码不见 mf 头文件 |
-| C8 | FS 自定义控制面链路 | 自研 store_service + cluster + lock + mesh，协议与传输全部 JSFS 自有 |
+| C8 | FS 自定义控制面链路 | 自研 store_service + cluster + lock，协议与传输全部 JSFS 自有；daemon 之间不互联 |
 | C9 | 不感知 CANN 版本，mf 由用户安装部署 | 公开头零 CANN 依赖（stream 为 `void*`）；JSFS_WITH_MF=ON 时仅做链接期依赖检查 |
 
 ### 2.2 典型业务场景
@@ -110,8 +110,8 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 | FR-008 | NPU 写两阶段 | prepare 预留布局后 submit 才放行写段；commit 发布 size/mtime/valid |
 | FR-009 | Host FUSE 回退 | read/write 经 bounce 缓冲与池 copy 完成；与 Native 元数据一致 |
 | FR-010 | 空间管理 | slice 所有权子分配器；2MiB 数据块/4KiB 元数据槽/16KiB 页；quarantine |
-| FR-011 | 控制面 | store_service（CAS/lease/watch）、成员心跳、leader 选举、失效 hint mesh |
-| FR-012 | 分布式锁 | lock/unlock/renew，fencing token；咨询式语义 |
+| FR-011 | 控制面 | store_service（CAS/lease/watch）、成员心跳、leader 选举、store watch 失效链路 |
+| FR-012 | 元数据锁 | lease/fencing token；daemon 内部使用，文件读写不互斥 |
 | FR-013 | 权限检查 | uid/gid/mode 在 open/create/unlink 等控制操作中执行 |
 | FR-014 | 修复工具 | mkfs/repair/bench 三口径基准 |
 | FR-015 | Python 接口 | 与 C ABI 一一对应的 pybind11 wheel |
@@ -133,7 +133,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 - **GVA 禁止 CPU 解引用**（底座契约）：Host 访问池内存一律经由 `IPoolBackend::GvaToLocalPtr`（仅本地槽返回有效指针）或 copy 引擎。
 - 单进程只能加入一个 ralloc 池（底座现状）：JSFS 池即该进程唯一的池；训练进程的 tensor 分配与文件数据共享该池。
 - 设备批量拷贝统一使用底座设备批量接口（形状对齐 `smem_ralloc_device_copy_batch`）：四组数组（sources/destinations/data_sizes/batch_size），传输方向由底座按段地址自动判定，读写段允许混合；单批段数受底座单次 kernel 启动段数上限约束，超限由 adapter 分批递交。
-- 应用契约：同一文件/目录同一时刻至多一个写操作者；违反契约的并发行为未定义（文档明示），可加咨询锁。
+- 应用契约：同一文件同一时刻至多一个写操作者（文件读写不加锁）；目录级跨 daemon 并发写由 daemon 元数据写锁防护；违反契约的并发行为未定义（文档明示）。
 
 ### 2.6 POSIX 子集
 
@@ -156,7 +156,7 @@ graph TB
         end
         SDK["client 模块<br/>C ABI + plan 编译 + 批量递交"]
         D["FUSE daemon<br/>inode_cache(分层验证) + fuse_ops + data_host"]
-        CP["control 模块<br/>cluster + lock + mesh"]
+        CP["control 模块<br/>cluster + lock"]
         SS["store_service<br/>KV+lease（独立进程或与 leader 同进程）"]
         FUSE["/dev/fuse"]
     end
@@ -216,9 +216,9 @@ jsfs/
 │   │   └── src/                           # superblock.cc metablock.cc dir_tree.cc extent_tree.cc
 │   │                                      # allocator.cc repair_scan.cc
 │   ├── control/                           # FS 自定义控制面
-│   │   ├── include/                       # frame.h control_store.h cluster.h lock.h mesh.h
+│   │   ├── include/                       # frame.h control_store.h cluster.h lock.h
 │   │   │                                  # kv_lease.h store_service.h
-│   │   ├── src/                           # frame.cc store_client.cc cluster.cc lock.cc mesh.cc
+│   │   ├── src/                           # frame.cc store_client.cc cluster.cc lock.cc
 │   │   └── store_service/                 # store_service.cc kv_lease.cc server.cc（jsfs_store bin）
 │   ├── daemon/                            # FUSE daemon
 │   │   ├── fuse_ops.cc  inode_cache.cc  data_host.cc
@@ -256,7 +256,7 @@ control ┘                     common（横切，无业务依赖）
 | D4 | 单池 | 固定 pool id；`create(maxDramSize, maxHbmSize)` 双窗；回避底座多池搁置问题 |
 | D5 | 元数据格式 | 定长、小端、显式保留字段；所有引用为 GVA；NPU 可直读解析（禁止序列化 C++ 对象内存布局） |
 | D6 | 池解耦 | `IPoolBackend` 内部适配接口 + `DeviceBatchDesc` 四组数组形状 + mf/posix_shm 双 adapter；mf 为自研轻量池（借鉴 memfabric GVA 编址 + dsa_rmt 批量递交机制），上层零底座头依赖 |
-| D7 | 控制面自研 | store_service（KV+lease）+ cluster（成员/leader）+ lock（fencing）+ mesh（失效 hint，best-effort）；正确性链路不经过它们 |
+| D7 | 控制面自研 | store_service（KV+lease）+ cluster（成员/leader）+ lock（fencing，daemon 内部）；正确性链路不经过它们 |
 | D8 | 写协议与崩溃一致性 | prepare→submit→commit 两阶段；无 journal：块内 sequence+CRC、superblock A/B、valid bitmap 兼作数据崩溃标记、重挂载修复扫描 |
 | D9 | inode 地址策略 | inode_id = MetaBlock GVA；V1 inode GVA 永久 quarantine 不复用；数据块安全等待后可复用 |
 
@@ -402,18 +402,17 @@ ExtentRecord 共 64B（0x00–0x3F 纯字段），无每记录 CRC——记录�
 
 - `jsfs_open` 在 MetaBlock 上 `session_refs++`，`jsfs_close` 递减；`writer_hint` 记录最近写会话摘要（仅诊断）。
 - 用途：unlink/删除路径据此延迟物理回收；quarantine 时长覆盖 `session_refs` 清零等待。
-- 应用单写契约下该计数为无竞争更新；恢复场景（进程崩溃）由会话 TTL（mesh 心跳派生，默认 30s）兜底递减。
+- 应用单写契约下该计数为无竞争更新；恢复场景（进程崩溃）由会话 TTL（会话续租派生，默认 30s）兜底递减。
 
 ### 4.2 接口设计
 
-#### 4.2.1 对外 C API（include/jsfs.h，唯一公开面，11 函数）
+#### 4.2.1 对外 C API（include/jsfs.h，唯一公开面，8 函数）
 
 ```c
 #define JSFS_ABI_VERSION 1
 
 typedef uint64_t jsfs_ino_t;
 typedef struct jsfs_file jsfs_file_t;
-typedef struct jsfs_lock jsfs_lock_t;
 
 typedef struct {
     uint32_t struct_size;
@@ -455,8 +454,6 @@ int32_t jsfs_submit(jsfs_file_t *file, const jsfs_io_batch_t *batch, void *strea
 int32_t jsfs_prepare_write(jsfs_file_t *file, uint64_t offset, uint64_t length);
 int32_t jsfs_commit(jsfs_file_t *file, uint32_t flags);
 int32_t jsfs_refresh(jsfs_file_t *file, uint64_t expected_layout);
-int32_t jsfs_lock(jsfs_file_t *file, uint32_t mode, uint32_t ttl_ms, jsfs_lock_t **out);
-int32_t jsfs_unlock(jsfs_lock_t *lock);
 ```
 
 `stream` 一律为 `void*`，公开头零 CANN 依赖。`jsfs_ino_t` 即 MetaBlock GVA，同时是 FUSE nodeid（0/1 保留）。
@@ -489,7 +486,8 @@ int32_t jsfs_unlock(jsfs_lock_t *lock);
 | jsfs_prepare_write | 写阶段①：分配 extent、写 extent 表、layout_version++ |
 | jsfs_commit | 写阶段②：valid 合并、size/mtime 发布；返回 0 才表示本写事务完成 |
 | jsfs_refresh | 布局失效后废弃旧计划并重新编译 |
-| jsfs_lock / jsfs_unlock | 咨询式分布式锁；句柄含全局单调 fencing token |
+
+分布式锁不对外暴露：目录/文件的创建删除等元数据互斥由 jsfs_daemon 内部经控制面完成（见 §4.3.4），SDK 数据面保持零控制面。
 
 **错误码**（与 `common/status.h` 对齐）：
 
@@ -504,8 +502,8 @@ int32_t jsfs_unlock(jsfs_lock_t *lock);
 | JSFS_ENOENT | 目录项不存在 | 调用方按未命中处理 |
 | JSFS_EEXISTS | create 目标已存在 | 返回调用方；不重试 |
 | JSFS_ENODEV | NPU/驱动/池 op 不支持 | 部署预检；不自动静默回退 |
-| JSFS_EBUSY | 会话/锁冲突 | 退避后重试 |
-| JSFS_ENOSYS | API 未实现（M4 阶段 lock/unlock） | 调用方降级处理 |
+| JSFS_EBUSY | 会话冲突 | 退避后重试 |
+| JSFS_ENOSYS | 预留 | 调用方降级处理 |
 
 #### 4.2.2 Python API（python/jsfs，与 C ABI 一一对应）
 
@@ -517,8 +515,6 @@ f = jsfs.open("/data.bin", "rw")
 f.write(offset, payload)
 data = f.read(offset, size)
 f.refresh(expected_layout)
-lk = f.lock("ex", ttl_ms=30000)
-lk.release()
 f.close()
 jsfs.uninit()
 ```
@@ -586,7 +582,7 @@ public:
 
 **双轮部署形态**：
 
-- host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK bootstrap 双模式：配置 `jsfs_config_t.store_url`（`host:port`）时连接 store_service 读 `pool:<fsid>` 记录发现 data_dir（mkfs `--store` 时注册），rank 经 `JSFS_RANK` 环境变量指定（默认 1）；未配置 store_url 时读池文件头发现参数（world/dram/hbm），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）。
+- host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。bootstrap 双模式：配置 store 地址时连接 store_service 读 `pool:<fsid>` 记录（`data_dir|super_a`，mkfs `--store` 时注册）——SDK 经 `jsfs_config_t.store_url`（`host:port`）取 data_dir（rank 经 `JSFS_RANK` 环境变量指定，默认 1），daemon 经 `--store` 取 data_dir 与 superblock 位置（免 locator 文件）；未配置时读池文件头/locator 文件发现参数（world/dram/hbm），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）。
 - 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，`device/eid_conf.cc`：兼容平文本——每行 32 hex、按 rank 序，与 hccl_rootinfo.json——按 rank_list 次序取 device 块内首个 addr_type=EID 的 addr）。
 - 通道拓扑：单 endpoint（本地 EID，UB_CTP）+ 单 multi-channel 实体（`asc::make_multi_channel_handle`，count = world−1，共享 Jetty；对偶规则 pair (i,j) 低序 CLIENT、高序侧 SERVER，端口/命名对称公式）。组内通道归实体所有、只能经实体使用：kernel 接收实体 device 地址，从 owned 句柄区（实体布局 {24B 头 + remote_info×N + ChannelHandle×N}）原位 GM 读句柄按 channel_idx 路由；host 不回读句柄、不对组内通道做独立操作，销毁统一走 `destroy_multi_channel_handle`。
 - 递交模型：单次 kernel launch 处理整轮混合 peer 段表（段表 32B/段：{dst, src, len, dir, channel_idx}，host 按 peer 排序）；kernel 内按通道分相执行——SIMT 批句柄建立即绑定单通道（"Every lane must pass the same channel"），一个批无法表达混通道轮次，故逐相切换批句柄；相内 1024-lane 并行构造 WQE、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}；own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达。launch 次数由 P（peer 数）摊到 1，commit 仍逐相一次。
@@ -633,13 +629,13 @@ public:
 
 | 键 | 值 | 用途 |
 | --- | --- | --- |
-| `pool:<fsid>` | data_dir 路径 | mkfs 注册，SDK store_url bootstrap 发现 |
-| `inval:<fsid>:<ino>` | layout epoch | SDK commit 发布，daemon watch 订阅后 notify |
+| `pool:<fsid>` | `data_dir|super_a`（`|` 分隔，super_a 为十六进制 GVA） | mkfs 注册；SDK store_url bootstrap 发现 data_dir；daemon `--store` bootstrap 直接获取挂载信息（不再依赖 locator 文件） |
+| `inval:<fsid>:<ino>` | layout epoch | SDK commit / daemon 写完成发布（daemon 侧去抖合并），订阅 daemon notify 失效内核缓存 |
 | `member:<fsid>:<rank>` | endpoint | cluster 成员（LEASE，心跳续租） |
 | `leader:<fsid>:<scope>` | 空 | leader 竞选（LEASE） |
-| `lock:<fsid>:<ino>` | 空 | 咨询锁（LEASE，token 即 fencing） |
+| `lock:<fsid>:<ino>` | 空 | daemon 元数据写锁（LEASE，token 即 fencing） |
 
-store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，`--host`/`--port` 可配）；`script/cluster/bootstrap.sh` 拉起服务并可选执行 mkfs 注册池记录。
+store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，`--host`/`--port` 可配）；`script/cluster/bootstrap.sh` 拉起服务并可选执行 mkfs 注册池记录。多文件系统 = 多条 `pool:<fsid>` 记录，各自独立 daemon 组与键前缀，互不干扰；daemon 之间不互联，store 为唯一协调点（bootstrap/锁/失效/成员）。
 
 **接口语义**：
 
@@ -647,8 +643,7 @@ store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，
 | --- | --- |
 | IControlStore | 控制面底座 KV：Get/Set/CAS/Lease（TTL 签发，可选 value 随租约存储）/Renew（续租）/Watch（前缀订阅，写操作异步推送 EVENT 帧）；由自研 store_service 实现（TCP + 自研二进制帧：16B 头 {magic, total_len, request_id, opcode, flags} + 小端 TLV payload） |
 | ClusterManager | 成员与 leader：Join 注册（LEASE + 心跳续租 ttl/3）；Members 经 Scan 前缀枚举（TTL 过期即淘汰）；ElectLeader 经 LEASE 竞选 + 后台续租（ttl/2），失主回调 LeaderCb(false) 后重新竞选。全部经 IControlStore 实现，无自有存储 |
-| LockService | 咨询式分布式锁：键 `lock:<fsid>:<ino>`，LEASE 签发 token；Acquire 返回含全局单调 fencing token 的句柄（后台续租线程 ttl/3）；持有者崩溃由 lease 过期自动释放 |
-| mesh | daemon 间 TCP+自研帧链路（`control/src/mesh.cc`，无适配接口头）：Publish / Subscribe（前缀），best-effort，失败静默降级 |
+| LockService | 元数据写锁（仅 EX）：键 `lock:<fsid>:<ino>`，LEASE 签发 token；Acquire 返回含全局单调 fencing token 的句柄（后台续租线程 ttl/3）；持有者崩溃由 lease 过期自动释放。调用方为 jsfs_daemon 的元数据写路径，不对外暴露 |
 
 **`meta/include/meta_access.h` / `dir_tree.h` / `extent_tree.h` / `allocator.h`**（daemon 与 client 共用）：
 
@@ -684,7 +679,7 @@ Status SliceReserve(uint64_t bytes);
 | extent_tree.h | LoadPlan 将内联+树压平为按 chunk 排序的平数组；AddExtent 服务 prepare；CommitValid 服务 commit；Truncate 旧块 DELETING 后进 quarantine |
 | allocator.h | 进程内 slice 所有权分配：4KiB 元数据槽 / 2MiB 数据块 / quarantine 释放 / 高水位 slice 预取 |
 
-**client（SDK 内部分层）**：`cabi.cc`（jsfs.h 实现入口）→ `fs_client.cc`（会话与锁）→ `npu/plan_builder.cc`（extent plan 编译为平坦段表，四组数组就绪形态，含零段标注）→ `npu/npu_io.cc`（批量递交：段裁剪/映射/组装四组数组，分批递交与段完成统计）→ `stream_mgr.cc`（stream 与事件生命周期）。
+**client（SDK 内部分层）**：`cabi.cc`（jsfs.h 实现入口）→ `fs_client.cc`（会话与写事务）→ `npu/plan_builder.cc`（extent plan 编译为平坦段表，四组数组就绪形态，含零段标注）→ `npu/npu_io.cc`（批量递交：段裁剪/映射/组装四组数组，分批递交与段完成统计）→ `stream_mgr.cc`（stream 与事件生命周期）。
 
 #### 4.2.4 三层可见性规则（CI 硬规则）
 
@@ -694,7 +689,7 @@ Status SliceReserve(uint64_t bytes);
 | 内部适配接口 | `src/*/include/` | 仓库内模块（adapter 实现者、跨模块调用），不安装 |
 | 私有实现 | `src/**` 其余 | 单模块内部 |
 
-- 用户视角只有 client 一层：锁经 `jsfs_lock` 暴露，用户感知不到 control 模块；`IPoolBackend`/`IControlStore` 等均为内部适配接口。
+- 用户视角只有 client 一层：锁不对外暴露，用户感知不到 control 模块（元数据互斥由 daemon 内部完成）；`IPoolBackend`/`IControlStore` 等均为内部适配接口。
 - `cmake --install` 仅安装 `include/jsfs.h`、`libjsfs_client`、daemon 二进制、tools；examples/tests 只允许 include 公开头。
 
 ### 4.3 关键算法 / 逻辑
@@ -713,7 +708,7 @@ Status SliceReserve(uint64_t bytes);
 - **probe 三要素** = {generation, sequence, version_field}；本地 probe 为一次解引用，远端 probe 为一次 ≤128B 拷贝。
 - **硬规则**：控制操作（open/prepare/commit/unlink/rename）永远重验证；FUSE 内核超时 ≤ daemon 剩余 TTL（entry_timeout/attr_timeout 下发时取 min），避免内核缓存活得比 daemon 缓存久。
 - **TTL 默认值**：dentry/inode/目录页 1s，negative 100~250ms；本地块 probe 免费，无 TTL 需求。
-- 失效 hint（store watch + daemon 间 mesh，best-effort）：SDK commit 发布 `inval:<fsid>:<ino>`，daemon（Invalidator）经 store Watch 与 mesh Subscribe 收到即触发 `fuse_lowlevel_notify_inval`；丢失由分层验证兜底，正确性不受影响。
+- 失效 hint（store watch，best-effort）：SDK commit 发布 `inval:<fsid>:<ino>`，daemon（Invalidator）经 store Watch 收到即触发 `fuse_lowlevel_notify_inval`；daemon 自身 FUSE 写完成后经 Invalidator 异步队列去抖合并发布同一事件（写路径零阻塞）。丢失由分层验证兜底，正确性不受影响。
 - 缓存对象：Dentry / Negative / Inode 属性 / 目录页 / extent plan（Host 回退用）；容量 LRU + 硬上限；daemon 重启全丢。
 
 #### 4.3.2 NPU open 五步（"编译"）
@@ -742,11 +737,13 @@ Status SliceReserve(uint64_t bytes);
 - truncate：停旧写会话约束 → 更新 size/valid → 旧块 DELETING → quarantine。
 - **FUSE 写（daemon）**：同步语义——分配 → 数据拷入（bounce→copy 引擎→data_gva）→ size/mtime 更新 → 返回。挂载 direct_io，无延迟回写状态。
 
-#### 4.3.4 分布式锁（咨询式）
+#### 4.3.4 元数据写锁（daemon 内部，仅 EX）
 
-- 键 `lock:<fsid>:<ino>`；`Acquire = store.Lease(key, ttl)`，返回 token 即 fencing；fencing token 全局单调（store_service 内存计数器签发）。
-- `Renew` 后台续租；持有者崩溃 → lease 过期自动释放；leader/成员变化不影响锁语义（不依赖 leader）。
-- 语义为咨询式：不持锁的写入不拦截；正确性边界在文档明示（见 §6.3）。
+- 目标：跨 daemon 的元数据块丢失更新防护——目录条目为整块重写 + sequence++（无 CAS），多挂载点并发 create/delete 同一父目录会互相覆盖。
+- 键 `lock:<fsid>:<ino>`；`Acquire = store.Lease(key, ttl)`，token 即 fencing；fencing token 全局单调（store_service 内存计数器签发）；后台续租；持有者崩溃由 lease 过期自动释放。
+- 加锁范围（EX，读不加锁）：mknod/mkdir/unlink/rmdir/rename 锁**父目录 ino**；truncate 锁**文件 ino**。持有时间 = 单次 FUSE op；冲突时短重试，超窗返回 EAGAIN。读一致性由失效推送 + TTL 分层验证收敛（读读天然并行）。
+- 文件读写路径零控制面：数据面单写契约（C2）约束同文件唯一写者，读旧由失效链路收敛。
+- 降级：未配置控制面时跳过锁、保持单写契约（单 daemon 部署无并发争用；多挂载点部署要求 store 在线，文档明示边界，见 §6.3）。
 
 #### 4.3.5 崩溃一致性（无 journal）
 
@@ -772,15 +769,14 @@ Status SliceReserve(uint64_t bytes);
 | --- | --- | --- | --- |
 | FS↔池（数据面） | memfabric libmf_smem（用户安装） | smem_ralloc 系 API | extend/copy/device_copy_batch |
 | FS↔池（控制） | libmf_smem | smem_ralloc init/create/join | 单池 bootstrap；不复用其内部 RPC 作 FS 语义通道 |
-| daemon/SDK↔store_service | TCP + 自研二进制帧（`control/src/frame.cc`） | GET/SET/CAS/LEASE/RENEW/RELEASE/WATCH/SCAN | bootstrap 发现、成员、锁、fencing、失效发布 |
-| daemon↔daemon（mesh） | TCP + 自研二进制帧 | MESH_MSG（前缀订阅） | 失效 hint、事件广播（best-effort） |
+| daemon/SDK↔store_service | TCP + 自研二进制帧（`control/src/frame.cc`） | GET/SET/CAS/LEASE/RENEW/RELEASE/WATCH/SCAN | bootstrap 发现、成员、锁、fencing、失效发布（含 daemon 间失效扇出） |
 | FUSE | /dev/fuse（libfuse3 lowlevel） | 内核协议 | Host POSIX 应用 |
 
 ### 5.2 控制面、数据面分离
 
-- 控制面（host CPU）：元数据操作、缓存、集群、锁——全部 JSFS 自有代码与协议。
+- 控制面（host CPU）：元数据操作、缓存、集群、锁——全部 JSFS 自有代码与协议；daemon 之间不互联，store_service 为唯一协调点。
 - 数据面（NPU 直驱）：`IPoolBackend` 一层之后完全是底座引擎（mf_adapter→SDMA/DEVICE_RDMA），JSFS 不触碰数据。
-- store_service 与 mesh 全部可停：停用后系统退化为 probe-only 模式，功能完整，仅丢失失效 hint 提速与锁功能。
+- store_service 可停：停用后系统退化为 probe-only 模式，功能完整，仅丢失失效 hint 提速与元数据互斥（单写契约兜底）。
 
 ### 5.3 资源生命周期
 
@@ -807,8 +803,7 @@ Status SliceReserve(uint64_t bytes);
 | 训练进程崩溃 | stream 资源本机清理 + 会话 TTL | session_refs 递减；未 commit 数据为无效区（读零） | 已 commit 数据保留 |
 | FAR 节点失效 | 池成员事件/读写错误 | 受影响 extent 返回 EIO；新分配避开失效 rank；repair 扫描 | 单副本数据块丢失（上层负责副本） |
 | 元数据块 CRC 损坏（torn write） | 读取校验失败 | 该块标记损坏；涉及文件 EIO；repair 确认模式修复 | 该 inode 元数据可能丢失 |
-| store_service 失效 | 连接/超时 | 锁不可用、失效 hint 停止；元数据链路照常（probe-only 降级） | 功能降级，正确性不变 |
-| mesh 断连 | 连接断开 | 静默降级 probe-only | 无正确性影响 |
+| store_service 失效 | 连接/超时 | 锁不可用（单写契约兜底）、失效 hint 停止；元数据链路照常（probe-only 降级） | 功能降级，正确性不变 |
 | NPU 卡失效 | runtime/stream 错误 | 该卡队列失败并释放会话；其他卡继续 | 远端已 commit 数据不受影响 |
 | Allocate 失败 | 返回 ENOSPC/EIO | 不修改业务元数据；换 rank 重试；slab 预取兜底 | 无部分提交 |
 | 地址与范围错误 | 段被跳过或读写错块 | plan_builder 单点构造并校验；probe 边界校验；段完成统计；不把跳过段当成功 |
@@ -825,7 +820,7 @@ Status SliceReserve(uint64_t bytes);
 - **池易失**：节点/池内存内容丢失即数据丢失；JSFS 不承诺掉电持久化，不可丢失数据须由上层复制到持久介质。
 - **单副本数据块**：FAR 失效致其上数据块丢失；需要副本的场景在上层处理，JSFS 数据面不引入复制路径。
 - **元数据单副本**：元数据块损坏（CRC 无法恢复）即该 inode 元数据丢失；repair 仅在"结构可推断"时修复。
-- **咨询锁非强制**：不使用锁而违反单写契约的并发行为未定义。
+- **单写契约非强制**：同文件并发写（违反契约）行为未定义；跨 daemon 的目录级并发写由元数据写锁防护（store 在线时），store 离线时多挂载点元数据并发为未定义。
 
 ---
 
@@ -835,8 +830,9 @@ Status SliceReserve(uint64_t bytes);
 
 | 对象 | 同步机制 | 说明 |
 | --- | --- | --- |
-| 同一文件/目录并发写 | 应用单写契约（可选咨询锁） | 契约是正确性前提；锁是可选强化 |
-| MetaBlock 单写者更新 | 无锁整块重写 + sequence++ | 契约下无并发写；跨节点写者互斥靠契约 |
+| 同一文件并发写 | 应用单写契约 | 契约是正确性前提；文件读写不加锁（锁不对外暴露） |
+| 目录/元数据并发写（跨 daemon） | 元数据写锁（daemon 内部，EX） | store 在线时防丢失更新；离线时单写契约兜底 |
+| MetaBlock 单写者更新 | 无锁整块重写 + sequence++ | 契约下无并发写；跨节点目录写者互斥靠元数据写锁 |
 | 缓存与权威一致 | 分层验证：本地块逐次 probe；远端块 TTL-first | 本地块强一致；远端普通查询有界陈旧 |
 | 分配器 | slice 所有权（进程内锁即可） | 零跨节点共享状态 |
 | NPU 数据 I/O | 每卡/每 stream 无共享锁 | 稳态零全局同步 |
@@ -846,7 +842,7 @@ Status SliceReserve(uint64_t bytes);
 
 - 缓存表：分片（按 ino 哈希 64 shard）读写锁；条目内 `std::shared_mutex`。
 - FUSE 请求处理：线程池（非协程池），每连接 per-thread dispatch；写路径持 per-inode 写 gate（对齐 3FS InodeIoGate 思路，防 read-write 竞态窗口）。
-- 控制面回调（mesh/store）：独立线程，回调只投递事件，不做元数据操作。
+- 控制面回调（store watch）：独立线程，回调只投递事件，不做元数据操作。
 
 ### 7.3 缓存条目状态机
 
@@ -884,9 +880,9 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 
 - 多 daemon 同池：跨节点 create/lookup/unlink 可见性（probe 后一致）；统一 inode_id。
 - NPU 路径模拟：`DeviceBatchCopy` 的 shm 实现验证 plan/零段/边界/部分完成语义。
-- 锁与集群：Acquire/Renew/TTL 释放/持有者崩溃/leader 选举/成员失效检测。
+- 锁与集群：Acquire/Renew/TTL 释放/持有者崩溃/leader 选举/成员失效检测；双 daemon 并发元数据互斥（§4.3.4）。
 - FUSE POSIX 子集：挂载全操作 + direct_io 语义 + FUSE 超时 ≤ TTL 校验。
-- 故障注入：daemon kill、store_service kill、mesh 断连、CRC 注入、请求超时重试幂等。
+- 故障注入：daemon kill、store_service kill、CRC 注入、请求超时重试幂等。
 
 ### 8.3 真机测试（npu_it，目标机型）
 
@@ -919,7 +915,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 
 | 风险 | 影响 | 对策 |
 | --- | --- | --- |
-| 应用未遵守单写契约 | 元数据丢失更新、目录覆盖、旧计划写新块 | 文档/SDK 强约束；诊断模式检测多写会话；提供咨询锁；不宣称完整 POSIX 并发 |
+| 应用未遵守单写契约 | 元数据丢失更新、目录覆盖、旧计划写新块 | 文档/SDK 强约束；诊断模式检测多写会话；目录级互斥由 daemon 元数据写锁防护；不宣称完整 POSIX 并发 |
 | GVA 被 Host 当指针解引用 | 56-bit 环境段错误/非可移植 | `jsfs::Gva` 封装无 operator*；内部适配接口边界；代码评审+静态检查 |
 | inode GVA 复用 ABA | 旧缓存/旧计划指向新文件 | V1 永久 quarantine；数据块复用等待期覆盖 probe/内核/会话/计划全部窗口 |
 | ralloc extend 频繁 | 组更新抖动，控制时延放大 | slab 高水位预取（64/256MiB 基线）；每 GiB extend 指标与容量规划 |
@@ -941,7 +937,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | M2 元数据子系统（~3w） | superblock/metablock/dir_tree/extent_tree/allocator/repair_scan；mkfs 工具 | 字节布局对照模型测试；多进程目录树共享；quarantine/ABA 用例通过 |
 | M3 FUSE daemon（~3w） | fuse_ops 全集 + inode_cache（分层验证）+ data_host 回退 + session | POSIX 子集集成测试；分层验证/TTL/strict 行为符合 §4.3.1 |
 | M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter 轻量池（GVA 编址 + 批量段表引擎：host 轮 + AIV 设备轮） | mock 全链路通过（含 daemon↔SDK 互操作）；引擎语义用例集 host 轮全绿；设备轮真机跑通同构用例 |
-| M5 控制面与 Python（~2w） | store_service/cluster/lock/mesh（自研帧）；SDK store_url bootstrap + daemon 失效链路（Invalidator）+ jsfs_lock/unlock；pybind11 wheel | 锁/成员/失效 hint 集成测试；降级模式验证；python 示例通过 |
+| M5 控制面与 Python（~2w） | store_service/cluster/lock（自研帧）；SDK store_url bootstrap + daemon 失效链路（Invalidator，store watch 统一通道）+ daemon 元数据写锁；pybind11 wheel | 锁/成员/失效 hint 集成测试；双 daemon 元数据互斥；降级模式验证；python 示例通过 |
 | M6 真机实测与长稳（~2w） | npu_it 全套；性能三口径基线；部署手册（script/deploy） | 发布准入（§8.4）全部满足 |
 
 **人力**：核心 2 人 × 13 周量级；关键路径为 M2→M3（元数据正确性）与 M4（数据面闭环）。
@@ -967,4 +963,4 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 - [ ] 分层验证是否符合设计：本地块逐次 probe、远端块 TTL-first、控制操作强制重验证；FUSE 超时是否 ≤ daemon TTL
 - [ ] quarantine 是否覆盖缓存/内核引用/会话/NPU 旧计划；V1 inode 是否确实不复用
 - [ ] 崩溃恢复是否到达"最后完整 CRC/超级块"状态；单写契约边界是否在文档明示
-- [ ] FS 控制面是否完全自研（未复用 ralloc 内部 RPC）；store/mesh 降级是否无损正确性
+- [ ] FS 控制面是否完全自研（未复用 ralloc 内部 RPC）；store 降级是否无损正确性

@@ -47,6 +47,21 @@ void DaemonCore::NotifyDataChanged(uint64_t ino_value)
     }
 }
 
+void DaemonCore::set_control_store(control::StoreClient* store)
+{
+    control_store_ = store;
+}
+
+control::StoreClient* DaemonCore::control_store() const
+{
+    return control_store_;
+}
+
+uint64_t DaemonCore::fsid() const
+{
+    return config_.fsid;
+}
+
 Status DaemonCore::Init(const DaemonConfig& config)
 {
     config_ = config;
@@ -77,20 +92,24 @@ Status DaemonCore::Init(const DaemonConfig& config)
         return s;
     }
 
-    std::string locator;
-    s = LocatorPath(config_, &locator);
-    if (s.IsError()) {
-        return s;
-    }
-    FILE* fp = std::fopen(locator.c_str(), "r");
-    if (fp == nullptr) {
-        return Status::Error(Code::Enoent, "superblock locator missing: " + locator);
-    }
     unsigned long long super_a = 0;
-    const int parsed = std::fscanf(fp, "%llx", &super_a);
-    std::fclose(fp);
-    if (parsed != 1) {
-        return Status::Error(Code::Eio, "superblock locator invalid");
+    if (config_.super_record_a != 0) {
+        super_a = config_.super_record_a;
+    } else {
+        std::string locator;
+        s = LocatorPath(config_, &locator);
+        if (s.IsError()) {
+            return s;
+        }
+        FILE* fp = std::fopen(locator.c_str(), "r");
+        if (fp == nullptr) {
+            return Status::Error(Code::Enoent, "superblock locator missing: " + locator);
+        }
+        const int parsed = std::fscanf(fp, "%llx", &super_a);
+        std::fclose(fp);
+        if (parsed != 1) {
+            return Status::Error(Code::Eio, "superblock locator invalid");
+        }
     }
     const meta::SuperblockLocation loc{Gva::From(super_a), Gva::From(super_a + 0x1000)};
     s = meta::SuperblockLoad(*store_, loc, &super_);
