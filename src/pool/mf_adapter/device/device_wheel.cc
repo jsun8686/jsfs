@@ -8,6 +8,8 @@
 #include <cstring>
 #include <vector>
 
+#include "eid_conf.h"
+
 #if JSFS_MF_CANN
 #include "asccomm/asccomm_host.h"
 #endif
@@ -214,57 +216,7 @@ Status DeviceWheel::Init(const WheelHostConfig& config)
 
 Status DeviceWheel::Impl::LoadEids(std::vector<std::vector<uint8_t>>* out)
 {
-    FILE* fp = std::fopen(config.eid_conf.c_str(), "r");
-    if (fp == nullptr) {
-        return Status::Error(Code::Enoent, "eid conf open failed: " + config.eid_conf);
-    }
-    std::vector<std::vector<uint8_t>> eids;
-    char line[256] = {};
-    while (std::fgets(line, sizeof(line), fp) != nullptr) {
-        std::vector<uint8_t> eid(kCommAddrEidLen, 0);
-        uint32_t nibbles = 0;
-        bool valid = true;
-        for (const char* p = line; *p != '\0' && *p != '\n' && *p != '\r'; ++p) {
-            if (*p == ' ' || *p == '\t') {
-                continue;
-            }
-            int32_t value = -1;
-            if (*p >= '0' && *p <= '9') {
-                value = *p - '0';
-            } else if (*p >= 'a' && *p <= 'f') {
-                value = *p - 'a' + 10;
-            } else if (*p >= 'A' && *p <= 'F') {
-                value = *p - 'A' + 10;
-            } else {
-                valid = false;
-                break;
-            }
-            if (nibbles >= kCommAddrEidLen * 2) {
-                valid = false;
-                break;
-            }
-            if (nibbles % 2 == 0) {
-                eid[nibbles / 2] = static_cast<uint8_t>(value << 4);
-            } else {
-                eid[nibbles / 2] |= static_cast<uint8_t>(value);
-            }
-            nibbles += 1;
-        }
-        if (!valid || nibbles != kCommAddrEidLen * 2) {
-            std::fclose(fp);
-            return Status::Error(Code::Einval, "eid conf line malformed");
-        }
-        eids.push_back(eid);
-        if (eids.size() >= config.world) {
-            break;
-        }
-    }
-    std::fclose(fp);
-    if (eids.size() < config.world) {
-        return Status::Error(Code::Einval, "eid conf lines fewer than world");
-    }
-    *out = std::move(eids);
-    return Status::Ok();
+    return LoadEidConf(config.eid_conf, config.world, out);
 }
 
 Status DeviceWheel::Impl::CreateEndpoint(const std::vector<std::vector<uint8_t>>& eids)

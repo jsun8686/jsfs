@@ -4,6 +4,7 @@ add_library(jsfs_pool_mf STATIC
   mf_pool_backend.cc
   device/hcomm_loader.cc
   device/device_wheel.cc
+  device/eid_conf.cc
 )
 
 target_include_directories(jsfs_pool_mf PUBLIC

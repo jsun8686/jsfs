@@ -48,6 +48,14 @@ target_include_directories(test_control_mesh PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(test_control_mesh PRIVATE jsfs_control)
 add_test(NAME jsfs.control_mesh COMMAND test_control_mesh)
 
+add_executable(test_eid_conf unit/test_eid_conf.cc)
+target_include_directories(test_eid_conf PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/support
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/pool/mf_adapter
+)
+target_link_libraries(test_eid_conf PRIVATE jsfs_common jsfs_pool)
+add_test(NAME jsfs.eid_conf COMMAND test_eid_conf)
+
 if(TARGET jsfs_daemon)
   add_executable(it_fuse_posix integration/it_fuse_posix.cc)
   target_include_directories(it_fuse_posix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
@@ -77,6 +85,23 @@ if(TARGET jsfs_daemon)
   )
   add_test(NAME jsfs.it_control_interop COMMAND it_control_interop)
   set_tests_properties(jsfs.it_control_interop PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+if(TARGET jsfs)
+  add_executable(it_python integration/it_python.cc)
+  target_include_directories(it_python PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/support
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/control/include
+  )
+  target_link_libraries(it_python PRIVATE jsfs_control)
+  target_compile_definitions(it_python PRIVATE
+    JSFS_MKFS_PATH="$<TARGET_FILE:jsfs_mkfs>"
+    JSFS_DAEMON_PATH="$<TARGET_FILE:jsfs_daemon>"
+    JSFS_PYTHON_EXAMPLE="${CMAKE_SOURCE_DIR}/examples/py_training.py"
+    JSFS_PYTHON_DIR="$<TARGET_FILE_DIR:jsfs>"
+  )
+  add_test(NAME jsfs.it_python COMMAND it_python)
+  set_tests_properties(jsfs.it_python PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 add_test(NAME jsfs.mkfs

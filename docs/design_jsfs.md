@@ -195,15 +195,11 @@ jsfs/
 ├── include/
 │   └── jsfs.h                             # 唯一对外 C 头：版本/错误码/11 函数/全部类型
 ├── python/                                # 训练推理入口（独立 wheel）
-│   ├── pyproject.toml
-│   └── jsfs/
-│       ├── __init__.py
-│       ├── _bind.cc                       # pybind11 绑定 C ABI
-│       └── jsfs.pyi                       # 类型存根
-├── script/                                # 版本生命周期：构建/安装（一次性）
-│   ├── build.sh  build_and_pack.sh
-│   ├── install.sh  uninstall.sh
-├── deploy/                                # 运行生命周期：拉起/挂载/编排（每次挂载）
+│   ├── jsfs_module.cc                     # pybind11 绑定 C ABI（host 轮读写/锁）
+│   ├── setup.py                           # pip wheel 打包（JSFS_BUILD 指向静态库）
+├── script/                                # 版本生命周期
+│   └── cluster/bootstrap.sh               # 拉起 jsfs_store + 可选 mkfs 注册池记录
+├── deploy/                                # 运行生命周期：拉起/挂载/编排（每次挂载，M6）
 │   ├── systemd/jsfs-daemon@.service  jsfs-store@.service
 │   ├── jsfs-mount.sh  jsfs-umount.sh  jsfs-status.sh
 │   └── cluster/bootstrap.sh  teardown.sh
@@ -516,18 +512,18 @@ int32_t jsfs_unlock(jsfs_lock_t *lock);
 ```python
 import jsfs
 
-jsfs.init(config)
-f = jsfs.open("/mnt/jsfs/data.bin", flags=jsfs.READ | jsfs.WRITE, prefetch_bytes=64 << 20)
-jsfs.prepare_write(f, offset, length)
-jsfs.submit(f, segments, stream)
-jsfs.commit(f)
-jsfs.refresh(f, expected_layout)
-jsfs.close(f)
-lk = jsfs.lock(f, mode=jsfs.LOCK_EX, ttl_ms=30000)
-jsfs.unlock(lk)
+jsfs.init(fsid=0x1234ABCD, store_url="127.0.0.1:7788", rank=1)
+f = jsfs.open("/data.bin", "rw")
+f.write(offset, payload)
+data = f.read(offset, size)
+f.refresh(expected_layout)
+lk = f.lock("ex", ttl_ms=30000)
+lk.release()
+f.close()
+jsfs.uninit()
 ```
 
-绑定层只做参数转换与错误码→异常映射（JSFSError 层级）；ABI 版本不符时 import 即报错。
+绑定层（`python/jsfs_module.cc`，pybind11）只做参数转换与错误码→RuntimeError 映射；`write` 内部串联 prepare→submit→commit；GIL 在递交期间释放。wheel 经 `python/setup.py` 打包（`JSFS_BUILD` 指向构建静态库，`pip wheel` 产出）。
 
 #### 4.2.3 模块内部适配接口（src/*/include，仓库内可见，不安装）
 
@@ -591,7 +587,7 @@ public:
 **双轮部署形态**：
 
 - host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK bootstrap 双模式：配置 `jsfs_config_t.store_url`（`host:port`）时连接 store_service 读 `pool:<fsid>` 记录发现 data_dir（mkfs `--store` 时注册），rank 经 `JSFS_RANK` 环境变量指定（默认 1）；未配置 store_url 时读池文件头发现参数（world/dram/hbm），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）。
-- 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，每行 32 hex、按 rank 序，思路同 dsa_rmt 的 eid_resolver）。
+- 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，`device/eid_conf.cc`：兼容平文本——每行 32 hex、按 rank 序，与 hccl_rootinfo.json——按 rank_list 次序取 device 块内首个 addr_type=EID 的 addr）。
 - 通道拓扑：单 endpoint（本地 EID，UB_CTP）+ 单 multi-channel 实体（`asc::make_multi_channel_handle`，count = world−1，共享 Jetty；对偶规则 pair (i,j) 低序 CLIENT、高序侧 SERVER，端口/命名对称公式）。组内通道归实体所有、只能经实体使用：kernel 接收实体 device 地址，从 owned 句柄区（实体布局 {24B 头 + remote_info×N + ChannelHandle×N}）原位 GM 读句柄按 channel_idx 路由；host 不回读句柄、不对组内通道做独立操作，销毁统一走 `destroy_multi_channel_handle`。
 - 递交模型：单次 kernel launch 处理整轮混合 peer 段表（段表 32B/段：{dst, src, len, dir, channel_idx}，host 按 peer 排序）；kernel 内按通道分相执行——SIMT 批句柄建立即绑定单通道（"Every lane must pass the same channel"），一个批无法表达混通道轮次，故逐相切换批句柄；相内 1024-lane 并行构造 WQE、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}；own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达。launch 次数由 P（peer 数）摊到 1，commit 仍逐相一次。
 - 设备轮配置项（环境变量）：`JSFS_MF_FATBIN`（fatbin 路径，必填）、`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`（默认 libascendcl.so / libhcomm.so）、`JSFS_DEVICE_ID`（默认取 rank）、`JSFS_MF_BLOCKDIM`（默认 8）、`JSFS_MF_LINK_TIMEOUT_MS`（默认 60000）。

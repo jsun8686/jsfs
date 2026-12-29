@@ -13,7 +13,10 @@ endif()
 
 option(JSFS_WITH_MF "Enable NPU device wheel in mf adapter (requires CANN)" OFF)
 option(JSFS_WITH_NPU "Enable NPU components" OFF)
+option(JSFS_WITH_PYTHON "Build python binding module" ON)
 option(JSFS_BUILD_TESTS "Build unit tests" ON)
+
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
@@ -26,6 +29,10 @@ add_subdirectory(src/client)
 add_subdirectory(src/control)
 add_subdirectory(src/daemon)
 add_subdirectory(tools)
+
+if(JSFS_WITH_PYTHON)
+  add_subdirectory(python)
+endif()
 
 if(JSFS_BUILD_TESTS)
   enable_testing()

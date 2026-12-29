@@ -1,0 +1,6 @@
+setup.py
+/mnt/d/code/jsfs/python/jsfs_module.cc
+jsfs.egg-info/PKG-INFO
+jsfs.egg-info/SOURCES.txt
+jsfs.egg-info/dependency_links.txt
+jsfs.egg-info/top_level.txt
