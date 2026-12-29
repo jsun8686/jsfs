@@ -126,10 +126,10 @@ if(TARGET mf_rank_probe)
 endif()
 
 add_test(NAME jsfs.deploy
-         COMMAND bash ${CMAKE_SOURCE_DIR}/deploy/selftest.sh)
+         COMMAND bash ${CMAKE_SOURCE_DIR}/deploy/deploy_selftest.sh)
 set_tests_properties(jsfs.deploy PROPERTIES SKIP_RETURN_CODE 77
   ENVIRONMENT "JSFS_BIN_DIR=${CMAKE_BINARY_DIR}")
 
 add_test(NAME jsfs.pkg
-         COMMAND bash ${CMAKE_SOURCE_DIR}/script/run_pkg_maker/selftest.sh)
+         COMMAND bash ${CMAKE_SOURCE_DIR}/script/run_pkg_maker/pkg_selftest.sh)
 set_tests_properties(jsfs.pkg PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)

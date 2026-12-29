@@ -198,14 +198,13 @@ jsfs/
 ├── python/                                # 训练推理入口（独立 wheel）
 │   ├── jsfs_module.cc                     # pybind11 绑定 C ABI（host 轮读写）
 │   ├── setup.py                           # pip wheel 打包（JSFS_BUILD 指向静态库）
-├── script/                                # 版本生命周期：构建/打包/安装
+├── script/                                # 版本生命周期：构建/打包
 │   ├── build_and_pack.sh                  # 一键构建 + install 归集 + wheel + .run 打包
-│   ├── run_pkg_maker/                     # run_header.sh make_run.sh install.sh uninstall.sh selftest.sh
-│   └── cluster/bootstrap.sh               # 拉起 jsfs_store + jsfs_poold + 可选 mkfs 注册池记录
-├── deploy/                                # 运行生命周期：挂载/卸载/状态/清理
-│   ├── jsfs-mount.sh  jsfs-umount.sh  jsfs-status.sh  selftest.sh
-│   ├── systemd/jsfs-daemon@.service  jsfs-store.service  jsfs-poold.service
-│   └── cluster/teardown.sh
+│   └── run_pkg_maker/                     # run_header.sh make_run.sh install.sh uninstall.sh pkg_selftest.sh
+├── deploy/                                # 运行生命周期：编排/挂载/卸载/状态/自验
+│   ├── cluster/bootstrap.sh  cluster/teardown.sh
+│   ├── jsfs-mount.sh  jsfs-umount.sh  jsfs-status.sh  deploy_selftest.sh
+│   └── systemd/jsfs-daemon@.service  jsfs-store.service  jsfs-poold.service
 ├── src/
 │   ├── common/
 │   │   ├── include/                       # gva.h status.h layout_codec.h log.h
@@ -476,7 +475,7 @@ int32_t jsfs_refresh(jsfs_file_t *file, uint64_t expected_layout);
 | jsfs_config_t | flags | JSFS_OPEN_READ / JSFS_OPEN_WRITE / JSFS_OPEN_STRICT |
 | jsfs_config_t | prefetch_bytes | 布局计划预取窗口；0 表示全量 |
 | jsfs_config_t | stream | 默认 stream（底座 stream 语义） |
-| jsfs_config_t | store_url | 控制面 bootstrap 地址；空串走默认发现 |
+| jsfs_config_t | store_url | 控制面 bootstrap 地址；必填（空串 EINVAL） |
 | jsfs_config_t | fsid | 文件系统实例标识 |
 | jsfs_open_options_t | struct_size / abi_version / flags | 会话级选项，预留扩展 |
 | jsfs_io_seg_t | file_offset / local_dva / size | 文件逻辑偏移、用户 HBM buffer 地址、本段字节数；local_dva 为池 device 带 GVA——mock 形态由 SDK 内部 arena（`jsfs_init` 分配 64MiB）提供，真机形态为用户 HBM 段注册后获得的 GVA |
@@ -644,7 +643,7 @@ public:
 | `leader:<fsid>:<scope>` | 空 | leader 竞选（LEASE） |
 | `lock:<fsid>:<ino>` | 空 | daemon 元数据写锁（LEASE，token 即 fencing） |
 
-store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，`--host`/`--port` 可配）；`script/cluster/bootstrap.sh` 拉起 store 与 poold 并可选执行 mkfs 注册池记录。多文件系统 = 多条 `pool:<fsid>` 记录，各自独立 daemon 组与键前缀，互不干扰；daemon 之间不互联，store 为唯一协调点（bootstrap/锁/失效/成员）。
+store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，`--host`/`--port` 可配）；`deploy/cluster/bootstrap.sh` 拉起 store 与 poold 并可选执行 mkfs 注册池记录。多文件系统 = 多条 `pool:<fsid>` 记录，各自独立 daemon 组与键前缀，互不干扰；daemon 之间不互联，store 为唯一协调点（bootstrap/锁/失效/成员）。
 
 **`pool/pool_service/`（池服务，bin `jsfs_poold`，默认端口 7789）**：
 
@@ -718,7 +717,7 @@ Status SliceReserve(uint64_t bytes);
 | 私有实现 | `src/**` 其余 | 单模块内部 |
 
 - 用户视角只有 client 一层：锁不对外暴露，用户感知不到 control 模块（元数据互斥由 daemon 内部完成）；`IPoolBackend`/`IControlStore` 等均为内部适配接口。
-- 安装与分发（as-built）：`cmake --install` 在默认前缀（/usr/local）时重定向到源内 `output/`，归集 `include/{jsfs.h,store_client.h}`、`lib64/libjsfs_client.so`（SHARED，另保留静态库供内部链接）、`bin/{jsfs_daemon,jsfs_store,jsfs_mkfs,jsfs_bench}`、`deploy/`、`script/cluster/`；`script/build_and_pack.sh` 一键构建 + 归集 + wheel + 打自解压 `.run` 包（`script/run_pkg_maker/`：tar payload + shell header），安装至 `/usr/local/jsfs/<version>` + `latest` 符号链接 + `set_env.sh`，支持 `--install-path/--uninstall/--skip-wheel`；examples/tests 只允许 include 公开头。
+- 安装与分发（as-built）：`cmake --install` 在默认前缀（/usr/local）时重定向到源内 `output/`，归集 `include/jsfs.h`（唯一公开头）、`lib64/libjsfs_client.so`（SHARED，另保留静态库供内部链接）、`bin/{jsfs_daemon,jsfs_store,jsfs_poold,jsfs_mkfs,jsfs_bench}`、`deploy/`（mount/umount/status/bootstrap/teardown/deploy_selftest + systemd 三单元）；`script/build_and_pack.sh` 一键构建 + 归集 + wheel + 打自解压 `.run` 包（`script/run_pkg_maker/`：tar payload + shell header，`pkg_selftest.sh` 打包自测），安装至 `/usr/local/jsfs/<version>` + `latest` 符号链接 + `set_env.sh`，支持 `--install-path/--uninstall/--skip-wheel`；examples/tests 只允许 include 公开头。
 
 ### 4.3 关键算法 / 逻辑
 
@@ -917,7 +916,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 - 双 daemon 元数据互斥（元数据写锁，§4.3.4）；daemon 各自 poold join 自动取 rank。
 - 锁与集群：Acquire/Renew/TTL 释放/持有者崩溃/leader 选举/成员失效检测。
 - 故障注入：daemon kill、store_service kill、CRC 注入、请求超时重试幂等。
-- 部署件与分发：`deploy/selftest.sh`（三件拉起→mount→写读→status→umount→teardown 全链路）与 `script/run_pkg_maker/selftest.sh`（.run 打包→安装→校验→卸载）纳入 ctest（jsfs.deploy / jsfs.pkg）。
+- 部署件与分发：`deploy/deploy_selftest.sh`（三件拉起→mount→写读→status→umount→teardown 全链路）与 `script/run_pkg_maker/pkg_selftest.sh`（.run 打包→安装→校验→卸载）纳入 ctest（jsfs.deploy / jsfs.pkg）。
 - 性能基线：`jsfs_bench`（copy=引擎批量拷吞吐、meta=Lookup/ReadBlock 延迟分位、fuse=顺序带宽与小 IO 延迟），ctest 冒烟 jsfs.bench（三件套 fixture）。
 - python 互操作：wheel 构建 + examples/py_training.py 端到端（it_python）。
 

@@ -13,7 +13,6 @@ add_library(jsfs_control STATIC
 
 target_include_directories(jsfs_control PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
-  ${CMAKE_SOURCE_DIR}/include
 )
 target_link_libraries(jsfs_control PUBLIC jsfs_common Threads::Threads)
 

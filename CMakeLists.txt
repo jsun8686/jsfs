@@ -38,7 +38,7 @@ if(CMAKE_INSTALL_PREFIX STREQUAL "/usr/local")
   set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/output" CACHE PATH "install root" FORCE)
 endif()
 
-install(FILES include/jsfs.h include/store_client.h DESTINATION include)
+install(FILES include/jsfs.h DESTINATION include)
 install(TARGETS jsfs_client_shared jsfs_mkfs jsfs_store jsfs_bench jsfs_poold
         LIBRARY DESTINATION lib64
         ARCHIVE DESTINATION lib64
@@ -48,8 +48,6 @@ if(TARGET jsfs_daemon)
 endif()
 install(DIRECTORY deploy/ DESTINATION deploy
         FILES_MATCHING PATTERN "*.sh" PATTERN "*.service" PATTERN "*.env.example")
-install(DIRECTORY script/cluster DESTINATION script
-        FILES_MATCHING PATTERN "*.sh")
 
 if(JSFS_BUILD_TESTS)
   enable_testing()

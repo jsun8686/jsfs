@@ -19,7 +19,7 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 - Python 绑定：`JSFS_WITH_PYTHON=ON`（默认，需 python3-dev + pybind11，WSL：`apt install python3-pip python3-pybind11`），产出 `build/python/jsfs*.so`；wheel：`cd python && JSFS_BUILD=<abs build> python3 -m pip wheel . -w dist --no-build-isolation`；`jsfs.init(fsid, store_url)`（rank 经 poold join 自动分配）
 - 性能基线：`jsfs_bench --fsid <id> --store host:port --suite copy,meta|fuse [--mount dir] [--rounds N] [--csv file]`
 - 安装分发：`cmake --install build`（默认前缀重定向到源内 `output/`）；`bash script/build_and_pack.sh` 一键构建+归集+wheel+自解压包（`output/jsfs-<ver>_<os>_<arch>.run`，装至 `/usr/local/jsfs/<version>` + `latest` + `set_env.sh`）
-- 部署件：`deploy/jsfs-mount.sh|--fsid|--mount|--store`、`jsfs-umount.sh`、`jsfs-status.sh`、`cluster/teardown.sh`（含 poold）、systemd 三单元（`deploy/systemd/`：store/poold/daemon@，EnvironmentFile `/etc/jsfs/*.env`）；`script/cluster/bootstrap.sh` 拉起 store+poold+mkfs；自验 `bash deploy/selftest.sh`
+- 部署件：`deploy/jsfs-mount.sh|--fsid|--mount|--store`、`jsfs-umount.sh`、`jsfs-status.sh`、`cluster/teardown.sh`（含 poold）、systemd 三单元（`deploy/systemd/`：store/poold/daemon@，EnvironmentFile `/etc/jsfs/*.env`）；`deploy/cluster/bootstrap.sh` 拉起 store+poold+mkfs；自验 `bash deploy/deploy_selftest.sh`
 - 真机测试入口：`test_mf_pool`（引擎 12 用例，env 门控）、`tests/integration/run_mf_pool_it.sh`（jsfs_poold + 双 `mf_rank_probe` 进程跨 rank 段递交校验）
 - 构建目录：`build/`；单测二进制：`build/tests/test_*`
 
@@ -27,7 +27,6 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 
 ```
 include/jsfs.h          唯一对外 C 头（8 函数 + 错误码；无锁 API）
-include/store_client.h  控制面 TCP 客户端（C++）
 src/common              Gva/Status/layout_codec/log
 src/pool                pool_backend.h/pool_registry.h（内部适配接口）
   ├ posix_shm_adapter   /dev/shm 池（WSL 全链路默认；Allocate 转发 poold）
@@ -38,10 +37,8 @@ src/control             自研控制面：frame/kv_lease/store_service（jsfs_st
 src/daemon              FUSE daemon + invalidator（store watch 失效链路）
 src/client              SDK：cabi/fs_client/session/plan_builder/npu_io/stream_mgr
 python/                 pybind11 模块 + setup.py（wheel）
-script/cluster/         bootstrap.sh（store+poold+mkfs 三件套）
-script/run_pkg_maker/   .run 自解压安装包（含 jsfs_poold）
-script/build_and_pack.sh 一键构建+归集+wheel+打包
-deploy/                 运行生命周期：mount/umount/status/selftest + systemd 三单元 + cluster/teardown
+script/                 版本生命周期：build_and_pack.sh + run_pkg_maker/（.run 自解压安装包含 jsfs_poold，pkg_selftest.sh 打包自测）
+deploy/                 运行生命周期：cluster/{bootstrap,teardown} + mount/umount/status + deploy_selftest.sh + systemd 三单元
 examples/               py_training.py（python SDK 示例）
 tools/                  mkfs + jsfs_bench + mf_rank_probe（真机双 rank 递交探针）
 tests/support/          jsfs_test.h/pool_env.h（in-process PoolHost）/meta_fixture.h

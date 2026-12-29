@@ -46,7 +46,7 @@ fi
 STORE_HOST="${STORE%%:*}"
 STORE_PORT="${STORE##*:}"
 if ! (exec 3<>"/dev/tcp/${STORE_HOST}/${STORE_PORT}") 2>/dev/null; then
-    echo "jsfs-mount: store not reachable at ${STORE}, run script/cluster/bootstrap.sh first" >&2
+    echo "jsfs-mount: store not reachable at ${STORE}, run deploy/cluster/bootstrap.sh first" >&2
     exit 1
 else
     exec 3>&- 3<&-
