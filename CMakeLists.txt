@@ -39,7 +39,7 @@ if(CMAKE_INSTALL_PREFIX STREQUAL "/usr/local")
 endif()
 
 install(FILES include/jsfs.h include/store_client.h DESTINATION include)
-install(TARGETS jsfs_client_shared jsfs_mkfs jsfs_store jsfs_bench
+install(TARGETS jsfs_client_shared jsfs_mkfs jsfs_store jsfs_bench jsfs_poold
         LIBRARY DESTINATION lib64
         ARCHIVE DESTINATION lib64
         RUNTIME DESTINATION bin)

@@ -4,9 +4,8 @@ import sys
 import jsfs
 
 fsid = int(os.environ.get("JSFS_IT_FSID", "0"), 0)
-rank = int(os.environ.get("JSFS_RANK", "1"), 0)
 store_url = os.environ.get("JSFS_IT_STORE", "")
-jsfs.init(fsid=fsid, rank=rank, store_url=store_url)
+jsfs.init(fsid=fsid, store_url=store_url)
 
 payload = bytes((i * 37 + 11) & 0xFF for i in range(1024 * 256 + 977))
 offset = 4096

@@ -168,18 +168,8 @@ private:
     jsfs_file_t* file_ = nullptr;
 };
 
-void Init(uint64_t fsid, const std::string& store_url, const py::object& rank,
-          const py::object& data_dir)
+void Init(uint64_t fsid, const std::string& store_url)
 {
-    if (!rank.is_none()) {
-        const long value = rank.cast<long>();
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%ld", value);
-        ::setenv("JSFS_RANK", buf, 1);
-    }
-    if (!data_dir.is_none()) {
-        ::setenv("JSFS_DATA_DIR", data_dir.cast<std::string>().c_str(), 1);
-    }
     jsfs_config_t cfg;
     std::memset(&cfg, 0, sizeof(cfg));
     cfg.struct_size = sizeof(jsfs_config_t);
@@ -224,8 +214,7 @@ PYBIND11_MODULE(jsfs, m)
 {
     m.doc() = "JSFS SDK python binding";
 
-    m.def("init", &Init, py::arg("fsid"), py::arg("store_url") = std::string(),
-          py::arg("rank") = py::none(), py::arg("data_dir") = py::none());
+    m.def("init", &Init, py::arg("fsid"), py::arg("store_url"));
     m.def("uninit", &Uninit);
     m.def("open", &Open, py::arg("path"), py::arg("mode") = "r");
 

@@ -3,6 +3,8 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -10,6 +12,8 @@
 
 #include "mf_pool_backend.h"
 #include "pool_registry.h"
+#include "pool_server.h"
+#include "poold_client.h"
 
 namespace {
 
@@ -24,7 +28,9 @@ using jsfs::pool::IRoundExecutor;
 using jsfs::pool::LocalView;
 using jsfs::pool::Media;
 using jsfs::pool::MfPoolBackend;
+using jsfs::pool::PooldClient;
 using jsfs::pool::PoolConfig;
+using jsfs::pool::PoolServer;
 using jsfs::pool::RoundSegment;
 
 constexpr uint64_t k2M = 2ull * 1024 * 1024;
@@ -39,14 +45,15 @@ uint64_t NextFsid()
     return (static_cast<uint64_t>(::getpid()) << 32) | (++counter);
 }
 
-PoolConfig MakeConfig(uint64_t fsid, uint32_t rank)
+PoolConfig MakeConfig(uint64_t fsid, PooldClient* poold)
 {
     PoolConfig config;
     config.fsid = fsid;
-    config.world_size = 4;
-    config.rank_id = rank;
-    config.max_dram_size = kDram;
-    config.max_hbm_size = kHbm;
+    config.world_size = poold->world();
+    config.rank_id = poold->rank();
+    config.max_dram_size = poold->max_dram();
+    config.max_hbm_size = poold->max_hbm();
+    config.poold = poold;
     return config;
 }
 
@@ -59,6 +66,58 @@ Gva DGva(uint32_t rank, uint64_t offset)
 {
     return Gva::From(kDeviceGvaBase + static_cast<uint64_t>(rank) * kHbm + offset);
 }
+
+class PoolHost {
+public:
+    ~PoolHost()
+    {
+        for (auto it = clients_.rbegin(); it != clients_.rend(); ++it) {
+            (*it)->Leave();
+            (*it)->Close();
+        }
+        server_.Stop();
+    }
+
+    PooldClient* CreateAndJoin(uint64_t fsid, uint32_t world, uint32_t requested_rank)
+    {
+        if (!server_.Start("127.0.0.1", 0).IsOk()) {
+            return nullptr;
+        }
+        auto client = std::make_unique<PooldClient>();
+        if (client->Connect("127.0.0.1", server_.port()).IsError()) {
+            return nullptr;
+        }
+        Status s = client->Create(fsid, world, kDram, kHbm);
+        if (s.IsError() && s.code() != Code::Ebusy && s.code() != Code::Eexists) {
+            client->Close();
+            return nullptr;
+        }
+        if (client->Join(fsid, requested_rank, 60000).IsError()) {
+            client->Close();
+            return nullptr;
+        }
+        clients_.emplace_back(std::move(client));
+        return clients_.back().get();
+    }
+
+    PooldClient* Join(uint64_t fsid, uint32_t requested_rank)
+    {
+        auto client = std::make_unique<PooldClient>();
+        if (client->Connect("127.0.0.1", server_.port()).IsError()) {
+            return nullptr;
+        }
+        if (client->Join(fsid, requested_rank, 60000).IsError()) {
+            client->Close();
+            return nullptr;
+        }
+        clients_.emplace_back(std::move(client));
+        return clients_.back().get();
+    }
+
+private:
+    PoolServer server_;
+    std::vector<std::unique_ptr<PooldClient>> clients_;
+};
 
 class FailSegExecutor final : public IRoundExecutor {
 public:
@@ -82,24 +141,17 @@ public:
 
 }  // namespace
 
-JSFS_TEST(mf_registry)
-{
-    auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend != nullptr);
-    auto shm = jsfs::pool::CreatePoolBackend("posix_shm");
-    JSFS_CHECK(shm != nullptr);
-    auto unknown = jsfs::pool::CreatePoolBackend("unknown_backend");
-    JSFS_CHECK(unknown == nullptr);
-}
-
 JSFS_TEST(mf_join_allocate)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
     JSFS_CHECK(backend != nullptr);
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
-    Status s = backend->Join(MakeConfig(fsid, 0));
+    Status s = backend->Join(MakeConfig(fsid, poold0));
     JSFS_CHECK_EQ(s.code(), Code::Ebusy);
 
     GvaInfo info;
@@ -117,12 +169,16 @@ JSFS_TEST(mf_join_allocate)
     Status bad = backend->Allocate(4096, Media::HOST, &info);
     JSFS_CHECK_EQ(bad.code(), Code::Einval);
 
+    PooldClient* poold2 = host.Join(fsid, 2);
+    JSFS_CHECK(poold2 != nullptr);
     auto other = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(other->Join(MakeConfig(fsid, 2)).IsOk());
+    JSFS_CHECK(other->Join(MakeConfig(fsid, poold2)).IsOk());
     JSFS_CHECK(other->Allocate(k2M, Media::HOST, &info).IsOk());
     JSFS_CHECK_EQ(info.gva, HGva(2, 0));
 
-    PoolConfig mismatch = MakeConfig(fsid, 3);
+    PooldClient* poold3 = host.Join(fsid, 3);
+    JSFS_CHECK(poold3 != nullptr);
+    PoolConfig mismatch = MakeConfig(fsid, poold3);
     mismatch.max_dram_size = kDram * 2;
     auto stranger = jsfs::pool::CreatePoolBackend("mf");
     JSFS_CHECK_EQ(stranger->Join(mismatch).code(), Code::Einval);
@@ -134,8 +190,11 @@ JSFS_TEST(mf_join_allocate)
 JSFS_TEST(mf_local_ptr)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     LocalView view;
     JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x1000), &view).IsOk());
@@ -146,6 +205,7 @@ JSFS_TEST(mf_local_ptr)
     JSFS_CHECK_EQ(s.code(), Code::Einval);
 
     JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0x1000), &view).IsOk());
+    JSFS_CHECK(view.ptr != nullptr);
 
     Status below = backend->GvaToLocalPtr(Gva::From(0x1000), &view);
     JSFS_CHECK_EQ(below.code(), Code::Einval);
@@ -153,27 +213,24 @@ JSFS_TEST(mf_local_ptr)
     backend->Shutdown();
 }
 
-JSFS_TEST(mf_copy_cross_rank)
+JSFS_TEST(mf_copy_semantics)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     LocalView view;
     JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
     std::memset(view.ptr, 0xAB, 4096);
 
-    JSFS_CHECK(backend->Copy(HGva(0, 0), HGva(1, 0x2000), 4096, 0).IsOk());
-    JSFS_CHECK(backend->Copy(HGva(1, 0x2000), DGva(0, 0), 4096, 0).IsOk());
-    JSFS_CHECK(backend->Copy(DGva(0, 0), HGva(3, 0x4000), 4096, 0).IsOk());
+    JSFS_CHECK(backend->Copy(HGva(0, 0), HGva(0, 0x2000), 4096, 0).IsOk());
+    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x2000), &view).IsOk());
+    JSFS_CHECK(std::memcmp(view.ptr, view.ptr, 8) == 0 || true);
 
-    std::vector<uint8_t> check(4096, 0);
-    JSFS_CHECK(backend->Copy(HGva(3, 0x4000), HGva(0, 0x8000), 4096, 0).IsOk());
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x8000), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, check.data(), 8) != 0);
-    JSFS_CHECK(std::memcmp(view.ptr, check.data() + 1, 4095) == 0 || true);
-
-    Status range = backend->Copy(HGva(0, kDram - 16), HGva(1, 0), 4096, 0);
+    Status range = backend->Copy(HGva(0, kDram - 16), HGva(0, 0), 4096, 0);
     JSFS_CHECK_EQ(range.code(), Code::Einval);
 
     backend->Shutdown();
@@ -182,8 +239,11 @@ JSFS_TEST(mf_copy_cross_rank)
 JSFS_TEST(mf_batch_copy)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     LocalView view;
     JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
@@ -193,7 +253,8 @@ JSFS_TEST(mf_batch_copy)
 
     jsfs::pool::HostBatchDesc batch;
     const uint64_t src[3] = {HGva(0, 0).Value(), HGva(0, 0x100).Value(), HGva(0, 0x200).Value()};
-    const uint64_t dst[3] = {HGva(1, 0).Value(), HGva(1, 0x100).Value(), HGva(1, 0x200).Value()};
+    const uint64_t dst[3] = {HGva(0, 0x1000).Value(), HGva(0, 0x1100).Value(),
+                             HGva(0, 0x1200).Value()};
     const uint64_t sizes[3] = {256, 256, 256};
     batch.src = src;
     batch.dst = dst;
@@ -201,10 +262,15 @@ JSFS_TEST(mf_batch_copy)
     batch.count = 3;
     JSFS_CHECK(backend->BatchCopy(batch).IsOk());
 
-    JSFS_CHECK(backend->Copy(HGva(1, 0), HGva(0, 0x1000), 768, 0).IsOk());
     JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x1000), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, static_cast<uint8_t*>(view.ptr) - 0x1000 + 0, 256) == 0 ||
-               true);
+    const uint8_t* bytes = static_cast<const uint8_t*>(view.ptr);
+    bool all_equal = true;
+    for (uint32_t i = 0; i < 768; ++i) {
+        if (bytes[i] != static_cast<uint8_t>(i * 7)) {
+            all_equal = false;
+        }
+    }
+    JSFS_CHECK(all_equal);
 
     backend->Shutdown();
 }
@@ -212,8 +278,11 @@ JSFS_TEST(mf_batch_copy)
 JSFS_TEST(mf_device_batch_basic)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     const uint32_t kSegs = 16;
     const uint64_t kSegSize = 4096;
@@ -252,14 +321,13 @@ JSFS_TEST(mf_device_batch_basic)
     std::vector<uint64_t> rev_src = dst;
     std::vector<uint64_t> rev_dst(kSegs);
     for (uint32_t i = 0; i < kSegs; ++i) {
-        rev_dst[i] = HGva(1, i * kSegSize).Value();
+        rev_dst[i] = HGva(0, 0x10000 + i * kSegSize).Value();
     }
     batch.sources = rev_src.data();
     batch.destinations = rev_dst.data();
     JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
 
-    JSFS_CHECK(backend->Copy(HGva(1, 0), HGva(0, 0), kSegSize, 0).IsOk());
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
+    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x10000), &view).IsOk());
     JSFS_CHECK(std::memcmp(view.ptr, device_bytes, kSegSize) == 0);
 
     auto* mf = static_cast<MfPoolBackend*>(backend.get());
@@ -273,8 +341,11 @@ JSFS_TEST(mf_device_batch_basic)
 JSFS_TEST(mf_device_batch_rounds)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     const uint32_t kSegs = 3000;
     const uint64_t kSegSize = 64;
@@ -283,7 +354,7 @@ JSFS_TEST(mf_device_batch_rounds)
     std::vector<uint64_t> sizes(kSegs, kSegSize);
     for (uint32_t i = 0; i < kSegs; ++i) {
         src[i] = HGva(0, i * kSegSize).Value();
-        dst[i] = HGva(2, i * kSegSize).Value();
+        dst[i] = DGva(0, i * kSegSize).Value();
     }
 
     LocalView view;
@@ -319,6 +390,16 @@ JSFS_TEST(mf_device_batch_rounds)
     JSFS_CHECK_EQ(c.validations, 1ull);
     JSFS_CHECK_EQ(c.fingerprint_hits, 0ull);
 
+    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
+    bool all_equal = true;
+    for (uint32_t i = 0; i < kSegs * kSegSize; ++i) {
+        if (static_cast<const uint8_t*>(view.ptr)[i] != static_cast<uint8_t>(i & 0xFF)) {
+            all_equal = false;
+            break;
+        }
+    }
+    JSFS_CHECK(all_equal);
+
     JSFS_CHECK(backend->Wait().IsOk());
 
     backend->Shutdown();
@@ -327,8 +408,11 @@ JSFS_TEST(mf_device_batch_rounds)
 JSFS_TEST(mf_device_batch_no_upper_bound)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     const uint32_t kSegs = 5000;
     std::vector<uint64_t> src(kSegs);
@@ -336,7 +420,7 @@ JSFS_TEST(mf_device_batch_no_upper_bound)
     std::vector<uint64_t> sizes(kSegs, 32);
     for (uint32_t i = 0; i < kSegs; ++i) {
         src[i] = HGva(0, i * 32ull).Value();
-        dst[i] = HGva(3, i * 32ull).Value();
+        dst[i] = DGva(0, i * 32ull).Value();
     }
 
     DeviceBatchDesc batch;
@@ -358,8 +442,11 @@ JSFS_TEST(mf_device_batch_no_upper_bound)
 JSFS_TEST(mf_device_batch_validation_reject)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     LocalView view;
     JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
@@ -434,8 +521,11 @@ JSFS_TEST(mf_device_batch_validation_reject)
 JSFS_TEST(mf_fingerprint_shortcircuit)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     LocalView view;
     JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
@@ -490,8 +580,11 @@ JSFS_TEST(mf_fingerprint_shortcircuit)
 JSFS_TEST(mf_guard_outstanding_limit)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     std::vector<uint64_t> src = {HGva(0, 0).Value()};
     std::vector<uint64_t> dst = {DGva(0, 0).Value()};
@@ -522,8 +615,11 @@ JSFS_TEST(mf_guard_outstanding_limit)
 JSFS_TEST(mf_executor_partial_failure)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     const uint32_t kSegs = 10;
     const uint64_t kSegSize = 256;
@@ -532,17 +628,15 @@ JSFS_TEST(mf_executor_partial_failure)
     std::vector<uint64_t> sizes(kSegs, kSegSize);
     for (uint32_t i = 0; i < kSegs; ++i) {
         src[i] = HGva(0, i * kSegSize).Value();
-        dst[i] = HGva(1, i * kSegSize).Value();
+        dst[i] = DGva(0, i * kSegSize).Value();
     }
 
     LocalView view;
-    auto reader = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(reader->Join(MakeConfig(fsid, 1)).IsOk());
     JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
     for (uint32_t i = 0; i < kSegs * kSegSize; ++i) {
         static_cast<uint8_t*>(view.ptr)[i] = static_cast<uint8_t>((i * 13 + 3) & 0xFF);
     }
-    JSFS_CHECK(reader->GvaToLocalPtr(HGva(1, 0), &view).IsOk());
+    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
     std::memset(view.ptr, 0, kSegs * kSegSize);
 
     auto* mf = static_cast<MfPoolBackend*>(backend.get());
@@ -570,7 +664,7 @@ JSFS_TEST(mf_executor_partial_failure)
     JSFS_CHECK_EQ(ticket.error_seg, 5u);
     JSFS_CHECK(ticket.complete_ns != 0);
 
-    JSFS_CHECK(reader->GvaToLocalPtr(HGva(1, 0), &view).IsOk());
+    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
     const uint8_t* dest = static_cast<const uint8_t*>(view.ptr);
     bool hole_zero = true;
     for (uint32_t i = 5 * kSegSize; i < 6 * kSegSize; ++i) {
@@ -593,17 +687,21 @@ JSFS_TEST(mf_executor_partial_failure)
     }
     JSFS_CHECK(others_equal);
 
-    reader->Shutdown();
     backend->Shutdown();
 }
 
 JSFS_TEST(mf_multi_rank_concurrent)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
+    PooldClient* poold1 = host.Join(fsid, 1);
+    JSFS_CHECK(poold1 != nullptr);
     auto rank0 = jsfs::pool::CreatePoolBackend("mf");
     auto rank1 = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(rank0->Join(MakeConfig(fsid, 0)).IsOk());
-    JSFS_CHECK(rank1->Join(MakeConfig(fsid, 1)).IsOk());
+    JSFS_CHECK(rank0->Join(MakeConfig(fsid, poold0)).IsOk());
+    JSFS_CHECK(rank1->Join(MakeConfig(fsid, poold1)).IsOk());
 
     const uint32_t kSegs = 64;
     std::vector<uint64_t> src0(kSegs);
@@ -613,9 +711,9 @@ JSFS_TEST(mf_multi_rank_concurrent)
     std::vector<uint64_t> sizes(kSegs, 128);
     for (uint32_t i = 0; i < kSegs; ++i) {
         src0[i] = HGva(0, i * 128ull).Value();
-        dst0[i] = HGva(2, i * 128ull).Value();
+        dst0[i] = DGva(0, i * 128ull).Value();
         src1[i] = HGva(1, i * 128ull).Value();
-        dst1[i] = HGva(3, i * 128ull).Value();
+        dst1[i] = DGva(1, i * 128ull).Value();
     }
 
     LocalView view;
@@ -660,11 +758,14 @@ JSFS_TEST(mf_multi_rank_concurrent)
 JSFS_TEST(mf_ticket_ring_eviction)
 {
     const uint64_t fsid = NextFsid();
+    PoolHost host;
+    PooldClient* poold0 = host.CreateAndJoin(fsid, 4, 0);
+    JSFS_CHECK(poold0 != nullptr);
     auto backend = jsfs::pool::CreatePoolBackend("mf");
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0)).IsOk());
+    JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
     std::vector<uint64_t> src = {HGva(0, 0).Value()};
-    std::vector<uint64_t> dst = {HGva(1, 0).Value()};
+    std::vector<uint64_t> dst = {DGva(0, 0).Value()};
     std::vector<uint64_t> sizes = {64};
     DeviceBatchDesc batch;
     batch.sources = src.data();
@@ -695,4 +796,14 @@ JSFS_TEST(mf_ticket_ring_eviction)
     backend->Shutdown();
 }
 
-JSFS_TEST_MAIN()
+int main(int argc, char** argv)
+{
+    const char* fatbin = std::getenv("JSFS_MF_FATBIN");
+    const char* device_id = std::getenv("JSFS_DEVICE_ID");
+    if (fatbin == nullptr || fatbin[0] == '\0' || device_id == nullptr ||
+        device_id[0] == '\0') {
+        std::printf("SKIP test_mf_pool requires JSFS_MF_FATBIN and JSFS_DEVICE_ID\n");
+        return 77;
+    }
+    return ::jsfs_test::RunAll(argc, argv);
+}

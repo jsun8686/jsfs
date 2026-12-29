@@ -7,8 +7,12 @@
 
 namespace jsfs::pool {
 
+class PooldClient;
+
 class ShmPoolBackend final : public IPoolBackend {
 public:
+    ShmPoolBackend();
+    ~ShmPoolBackend() override;
     Status Join(const PoolConfig& config) override;
     Status Allocate(uint64_t size_2m_aligned, Media media, GvaInfo* out) override;
     Status GvaToLocalPtr(Gva gva, LocalView* out) override;
@@ -41,6 +45,7 @@ private:
     uint64_t max_hbm_ = 0;
     uint64_t host_file_base_ = 0;
     uint64_t device_file_base_ = 0;
+    PooldClient* poold_ = nullptr;
     bool joined_ = false;
 };
 

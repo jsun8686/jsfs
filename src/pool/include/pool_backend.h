@@ -8,6 +8,8 @@
 
 namespace jsfs::pool {
 
+class PooldClient;
+
 enum class Media { HOST, DEVICE };
 
 struct GvaInfo {
@@ -29,6 +31,7 @@ struct PoolConfig {
     uint64_t max_hbm_size = 0;
     std::string data_dir;
     std::string store_url;
+    PooldClient* poold = nullptr;
 };
 
 struct DeviceBatchDesc {

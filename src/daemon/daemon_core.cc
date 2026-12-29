@@ -10,18 +10,6 @@
 
 namespace jsfs::daemon {
 
-Status LocatorPath(const DaemonConfig& config, std::string* out)
-{
-    if (config.fsid == 0) {
-        return Status::Error(Code::Einval, "fsid is required");
-    }
-    char name[80];
-    std::snprintf(name, sizeof(name), "jsfs_loc_%016llx",
-                  static_cast<unsigned long long>(config.fsid));
-    *out = config.data_dir + "/" + name;
-    return Status::Ok();
-}
-
 Status DaemonCore::Create(const DaemonConfig& config, std::unique_ptr<DaemonCore>* out)
 {
     std::unique_ptr<DaemonCore> core(new DaemonCore());
@@ -76,6 +64,7 @@ Status DaemonCore::Init(const DaemonConfig& config)
     pool_config.max_dram_size = config.max_dram_size;
     pool_config.max_hbm_size = config.max_hbm_size;
     pool_config.data_dir = config.data_dir;
+    pool_config.poold = config.poold;
     Status s = backend_->Join(pool_config);
     if (s.IsError()) {
         return s;
@@ -92,24 +81,9 @@ Status DaemonCore::Init(const DaemonConfig& config)
         return s;
     }
 
-    unsigned long long super_a = 0;
-    if (config_.super_record_a != 0) {
-        super_a = config_.super_record_a;
-    } else {
-        std::string locator;
-        s = LocatorPath(config_, &locator);
-        if (s.IsError()) {
-            return s;
-        }
-        FILE* fp = std::fopen(locator.c_str(), "r");
-        if (fp == nullptr) {
-            return Status::Error(Code::Enoent, "superblock locator missing: " + locator);
-        }
-        const int parsed = std::fscanf(fp, "%llx", &super_a);
-        std::fclose(fp);
-        if (parsed != 1) {
-            return Status::Error(Code::Eio, "superblock locator invalid");
-        }
+    unsigned long long super_a = config_.super_record_a;
+    if (super_a == 0) {
+        return Status::Error(Code::Einval, "superblock record missing");
     }
     const meta::SuperblockLocation loc{Gva::From(super_a), Gva::From(super_a + 0x1000)};
     s = meta::SuperblockLoad(*store_, loc, &super_);

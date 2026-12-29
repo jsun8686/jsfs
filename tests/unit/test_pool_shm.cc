@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "pool_env.h"
 #include "pool_registry.h"
 
 namespace {
@@ -21,6 +22,7 @@ using jsfs::pool::IPoolBackend;
 using jsfs::pool::LocalView;
 using jsfs::pool::Media;
 using jsfs::pool::PoolConfig;
+using jsfs_test::PoolHost;
 
 constexpr uint64_t k2M = 2ull * 1024 * 1024;
 constexpr uint64_t kHostGvaBase = 0x280000000000ull;
@@ -30,17 +32,6 @@ uint64_t NextFsid()
 {
     static uint64_t counter = 0;
     return (static_cast<uint64_t>(::getpid()) << 32) | (++counter);
-}
-
-PoolConfig MakeConfig(uint64_t fsid, uint32_t rank, uint64_t dram, uint64_t hbm)
-{
-    PoolConfig config;
-    config.fsid = fsid;
-    config.world_size = 4;
-    config.rank_id = rank;
-    config.max_dram_size = dram;
-    config.max_hbm_size = hbm;
-    return config;
 }
 
 }  // namespace
@@ -58,7 +49,9 @@ JSFS_TEST(join_allocate_host)
     auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
     JSFS_CHECK(backend != nullptr);
     const uint64_t fsid = NextFsid();
-    Status s = backend->Join(MakeConfig(fsid, 0, 16 * k2M, 8 * k2M));
+    PoolHost host;
+    JSFS_CHECK(host.Start(fsid, 4, 16 * k2M, 8 * k2M));
+    Status s = backend->Join(host.Config(fsid, host.first()));
     JSFS_CHECK(s.IsOk());
 
     GvaInfo first;
@@ -97,7 +90,9 @@ JSFS_TEST(join_allocate_device)
 {
     auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
     const uint64_t fsid = NextFsid();
-    JSFS_CHECK(backend->Join(MakeConfig(fsid, 0, 8 * k2M, 4 * k2M)).IsOk());
+    PoolHost host;
+    JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 4 * k2M));
+    JSFS_CHECK(backend->Join(host.Config(fsid, host.first())).IsOk());
 
     GvaInfo dev;
     Status s = backend->Allocate(2 * k2M, Media::DEVICE, &dev);
@@ -107,10 +102,13 @@ JSFS_TEST(join_allocate_device)
     JSFS_CHECK_EQ(dev.owner_rank, 0u);
 
     auto no_hbm = jsfs::pool::CreatePoolBackend("posix_shm");
-    JSFS_CHECK(no_hbm->Join(MakeConfig(NextFsid(), 0, 8 * k2M, 0)).IsOk());
+    const uint64_t no_hbm_fsid = NextFsid();
+    PoolHost host2;
+    JSFS_CHECK(host2.Start(no_hbm_fsid, 4, 8 * k2M, 0));
+    JSFS_CHECK(no_hbm->Join(host2.Config(no_hbm_fsid, host2.first())).IsOk());
     GvaInfo rejected;
     s = no_hbm->Allocate(2 * k2M, Media::DEVICE, &rejected);
-    JSFS_CHECK_EQ(s.code(), Code::Enodev);
+    JSFS_CHECK_EQ(s.code(), Code::Enospc);
 }
 
 JSFS_TEST(not_joined_rejects)
@@ -127,13 +125,18 @@ JSFS_TEST(param_mismatch)
 {
     auto backend0 = jsfs::pool::CreatePoolBackend("posix_shm");
     const uint64_t fsid = NextFsid();
-    JSFS_CHECK(backend0->Join(MakeConfig(fsid, 0, 16 * k2M, 0)).IsOk());
+    PoolHost host;
+    JSFS_CHECK(host.Start(fsid, 4, 16 * k2M, 0));
+    JSFS_CHECK(backend0->Join(host.Config(fsid, host.first())).IsOk());
 
     auto backend1 = jsfs::pool::CreatePoolBackend("posix_shm");
-    PoolConfig mismatched = MakeConfig(fsid, 1, 8 * k2M, 0);
+    PoolConfig mismatched = host.Config(fsid, host.first());
+    mismatched.rank_id = 1;
+    mismatched.max_dram_size = 8 * k2M;
     JSFS_CHECK_EQ(backend1->Join(mismatched).code(), Code::Einval);
 
-    PoolConfig same = MakeConfig(fsid, 1, 16 * k2M, 0);
+    PoolConfig same = host.Config(fsid, host.first());
+    same.rank_id = 1;
     JSFS_CHECK(backend1->Join(same).IsOk());
     JSFS_CHECK(backend1->Shutdown().IsOk());
     JSFS_CHECK(backend0->Shutdown().IsOk());
@@ -144,8 +147,12 @@ JSFS_TEST(local_remote_semantics)
     auto backend0 = jsfs::pool::CreatePoolBackend("posix_shm");
     auto backend1 = jsfs::pool::CreatePoolBackend("posix_shm");
     const uint64_t fsid = NextFsid();
-    JSFS_CHECK(backend0->Join(MakeConfig(fsid, 0, 8 * k2M, 0)).IsOk());
-    JSFS_CHECK(backend1->Join(MakeConfig(fsid, 1, 8 * k2M, 0)).IsOk());
+    PoolHost host;
+    JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 0));
+    auto* c1 = host.JoinRank(fsid, 4, 8 * k2M, 0, 1);
+    JSFS_CHECK(c1 != nullptr);
+    JSFS_CHECK(backend0->Join(host.Config(fsid, host.first())).IsOk());
+    JSFS_CHECK(backend1->Join(host.Config(fsid, c1)).IsOk());
 
     GvaInfo local_block;
     JSFS_CHECK(backend0->Allocate(2 * k2M, Media::HOST, &local_block).IsOk());
@@ -179,10 +186,9 @@ JSFS_TEST(enospc_rollback)
 {
     auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
     const uint64_t fsid = NextFsid();
-    PoolConfig config = MakeConfig(fsid, 0, 8 * k2M, 0);
-    config.world_size = 1;
-    config.rank_id = 0;
-    JSFS_CHECK(backend->Join(config).IsOk());
+    PoolHost host;
+    JSFS_CHECK(host.Start(fsid, 1, 8 * k2M, 0));
+    JSFS_CHECK(backend->Join(host.Config(fsid, host.first())).IsOk());
 
     GvaInfo first;
     JSFS_CHECK(backend->Allocate(2 * k2M, Media::HOST, &first).IsOk());
@@ -204,8 +210,12 @@ JSFS_TEST(batch_and_device_copy)
     auto backend0 = jsfs::pool::CreatePoolBackend("posix_shm");
     auto backend1 = jsfs::pool::CreatePoolBackend("posix_shm");
     const uint64_t fsid = NextFsid();
-    JSFS_CHECK(backend0->Join(MakeConfig(fsid, 0, 8 * k2M, 4 * k2M)).IsOk());
-    JSFS_CHECK(backend1->Join(MakeConfig(fsid, 1, 8 * k2M, 4 * k2M)).IsOk());
+    PoolHost host;
+    JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 4 * k2M));
+    auto* c1 = host.JoinRank(fsid, 4, 8 * k2M, 4 * k2M, 1);
+    JSFS_CHECK(c1 != nullptr);
+    JSFS_CHECK(backend0->Join(host.Config(fsid, host.first())).IsOk());
+    JSFS_CHECK(backend1->Join(host.Config(fsid, c1)).IsOk());
 
     GvaInfo src0;
     GvaInfo src1;
@@ -234,7 +244,7 @@ JSFS_TEST(batch_and_device_copy)
     DeviceBatchDesc dev_batch;
     const uint64_t dev_srcs[3] = {src0.gva.Value(), src1.gva.Value(), src0.gva.Value() + 4096};
     const uint64_t dev_dsts[3] = {dev_dst.gva.Value() + 8192, dev_dst.gva.Value() + 16384,
-                                  dev_dst.gva.Value() + 24576};
+                                   dev_dst.gva.Value() + 24576};
     const uint64_t dev_sizes[3] = {20, 20, 4};
     dev_batch.sources = dev_srcs;
     dev_batch.destinations = dev_dsts;

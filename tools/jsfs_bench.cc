@@ -75,16 +75,19 @@ bool ParseUint64(const char* text, uint64_t* out)
     return true;
 }
 
-bool ParseStorelessEnv(SessionConfig* config)
+bool ParseStoreAddr(const char* text, std::string* host, uint16_t* port)
 {
-    const char* dir = std::getenv("JSFS_DATA_DIR");
-    if (dir != nullptr && dir[0] != '\0') {
-        config->data_dir = dir;
+    const char* colon = std::strchr(text, ':');
+    if (colon == nullptr || colon == text) {
+        return false;
     }
-    const char* rank = std::getenv("JSFS_RANK");
-    if (rank != nullptr && rank[0] != '\0') {
-        config->rank_id = static_cast<uint32_t>(std::strtoul(rank, nullptr, 0));
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(colon + 1, &end, 10);
+    if (end == nullptr || *end != '\0' || value == 0 || value > 0xFFFF) {
+        return false;
     }
+    host->assign(text, static_cast<size_t>(colon - text));
+    *port = static_cast<uint16_t>(value);
     return true;
 }
 
@@ -321,6 +324,7 @@ int main(int argc, char** argv)
     std::string suite = "all";
     std::string mount;
     std::string csv_path;
+    std::string store_addr;
     uint64_t rounds = 50;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--fsid") == 0 && ParseUint64(argv[i + 1], &fsid)) {
@@ -332,12 +336,21 @@ int main(int argc, char** argv)
             csv_path = argv[i + 1];
         } else if (std::strcmp(argv[i], "--rounds") == 0 &&
                    ParseUint64(argv[i + 1], &rounds)) {
+        } else if (std::strcmp(argv[i], "--store") == 0) {
+            store_addr = argv[i + 1];
         }
     }
-    if (fsid == 0) {
+    if (fsid == 0 || store_addr.empty()) {
         std::fprintf(stderr,
-                     "usage: jsfs_bench --fsid <id> [--suite all|copy|meta|fuse] "
-                     "[--mount <dir>] [--rounds N] [--csv <file>]\n");
+                     "usage: jsfs_bench --fsid <id> --store host:port "
+                     "[--suite all|copy|meta|fuse] [--mount <dir>] [--rounds N] "
+                     "[--csv <file>]\n");
+        return 2;
+    }
+    std::string store_host;
+    uint16_t store_port = 0;
+    if (!ParseStoreAddr(store_addr.c_str(), &store_host, &store_port)) {
+        std::fprintf(stderr, "jsfs_bench: invalid store address: %s\n", store_addr.c_str());
         return 2;
     }
 
@@ -357,7 +370,8 @@ int main(int argc, char** argv)
     if (want_copy || want_meta) {
         SessionConfig config;
         config.fsid = fsid;
-        ParseStorelessEnv(&config);
+        config.store_host = store_host;
+        config.store_port = store_port;
         std::unique_ptr<Session> session;
         Status s = Session::Create(config, &session);
         if (s.IsError()) {

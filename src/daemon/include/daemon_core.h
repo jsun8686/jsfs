@@ -13,6 +13,10 @@
 #include "store_client.h"
 #include "superblock.h"
 
+namespace jsfs::pool {
+class PooldClient;
+}
+
 namespace jsfs::daemon {
 
 class InodeCache;
@@ -20,13 +24,14 @@ class DataHost;
 
 struct DaemonConfig {
     uint64_t fsid = 0;
-    uint32_t world_size = 4;
+    uint32_t world_size = 0;
     uint32_t rank_id = 0;
-    uint64_t max_dram_size = 512ull * 1024 * 1024;
+    uint64_t max_dram_size = 0;
     uint64_t max_hbm_size = 0;
-    std::string backend_name = "mf";
-    std::string data_dir = "/dev/shm";
+    std::string backend_name;
+    std::string data_dir;
     uint64_t super_record_a = 0;
+    pool::PooldClient* poold = nullptr;
     uint64_t ttl_ms = 1000;
     uint64_t negative_ttl_ms = 250;
     bool strict = false;
@@ -82,7 +87,5 @@ private:
     std::function<void(uint64_t)> data_notifier_;
     control::StoreClient* control_store_ = nullptr;
 };
-
-Status LocatorPath(const DaemonConfig& config, std::string* out);
 
 }  // namespace jsfs::daemon

@@ -20,7 +20,11 @@
 #include "meta_access.h"
 #include "pool_backend.h"
 #include "pool_registry.h"
+#include "pool_server.h"
+#include "poold_client.h"
 #include "session.h"
+#include "store_client.h"
+#include "store_service.h"
 #include "superblock.h"
 
 namespace {
@@ -43,25 +47,55 @@ constexpr uint64_t kHbm = 256ull * 1024 * 1024;
 
 struct Fixture {
     uint64_t fsid = 0;
+    std::string store_addr;
+    jsfs::control::StoreService control_store;
+    jsfs::pool::PoolServer poold_server;
+    std::unique_ptr<jsfs::pool::PooldClient> poold;
     std::unique_ptr<jsfs::pool::IPoolBackend> backend;
     std::unique_ptr<MetaAllocator> allocator;
     std::unique_ptr<MetaStore> store;
     std::unique_ptr<jsfs::meta::DirTree> dir_tree;
     std::unique_ptr<jsfs::meta::ExtentTree> extent_tree;
     Gva root;
-    std::string locator_path;
 
     explicit Fixture(uint64_t id)
     {
         fsid = id;
-        backend = jsfs::pool::CreatePoolBackend("mf");
+        if (control_store.Start("127.0.0.1", 0).IsError()) {
+            return;
+        }
+        char addr[32];
+        std::snprintf(addr, sizeof(addr), "127.0.0.1:%u",
+                      static_cast<unsigned>(control_store.port()));
+        store_addr = addr;
+        if (poold_server.Start("127.0.0.1", 0).IsError()) {
+            return;
+        }
+        std::snprintf(addr, sizeof(addr), "127.0.0.1:%u",
+                      static_cast<unsigned>(poold_server.port()));
+        const std::string poold_addr = addr;
+
+        poold = std::make_unique<jsfs::pool::PooldClient>();
+        if (poold->Connect("127.0.0.1", poold_server.port()).IsError()) {
+            return;
+        }
+        Status s = poold->Create(fsid, 4, kDram, kHbm);
+        if (s.IsError() && s.code() != Code::Ebusy) {
+            return;
+        }
+        if (poold->Join(fsid, 0, 60000).IsError()) {
+            return;
+        }
+
+        backend = jsfs::pool::CreatePoolBackend("posix_shm");
         jsfs::pool::PoolConfig config;
         config.fsid = fsid;
-        config.world_size = 4;
-        config.rank_id = 0;
-        config.max_dram_size = kDram;
-        config.max_hbm_size = kHbm;
+        config.world_size = poold->world();
+        config.rank_id = poold->rank();
+        config.max_dram_size = poold->max_dram();
+        config.max_hbm_size = poold->max_hbm();
         config.data_dir = "/dev/shm";
+        config.poold = poold.get();
         if (backend->Join(config).IsError()) {
             return;
         }
@@ -111,16 +145,22 @@ struct Fixture {
             return;
         }
 
-        char locator[64];
-        std::snprintf(locator, sizeof(locator), "/dev/shm/jsfs_loc_%016llx",
-                      static_cast<unsigned long long>(fsid));
-        locator_path = locator;
-        FILE* fp = std::fopen(locator_path.c_str(), "w");
-        if (fp != nullptr) {
-            std::fprintf(fp, "%llx\n",
-                         static_cast<unsigned long long>(super_slice.gva.Value()));
-            std::fclose(fp);
+        jsfs::control::StoreClient register_client;
+        if (register_client.Connect("127.0.0.1", control_store.port()).IsError()) {
+            return;
         }
+        char pool_key[48];
+        std::snprintf(pool_key, sizeof(pool_key), "pool:%016llx",
+                      static_cast<unsigned long long>(fsid));
+        char pool_value[380];
+        std::snprintf(pool_value, sizeof(pool_value), "/dev/shm|%llx|posix_shm|%s",
+                      static_cast<unsigned long long>(loc.record_a.Value()),
+                      poold_addr.c_str());
+        if (register_client.Set(pool_key, pool_value).IsError()) {
+            register_client.Close();
+            return;
+        }
+        register_client.Close();
     }
 
     bool Ok() const
@@ -250,16 +290,27 @@ struct Fixture {
 
     void Cleanup()
     {
-        if (!locator_path.empty()) {
-            ::unlink(locator_path.c_str());
-        }
         char pool[64];
-        std::snprintf(pool, sizeof(pool), "/dev/shm/jsfs_pool_%016llx",
+        std::snprintf(pool, sizeof(pool), "/dev/shm/jsfs_shm_%016llx",
                       static_cast<unsigned long long>(fsid));
         if (backend != nullptr) {
             backend->Shutdown();
         }
+        if (poold != nullptr) {
+            poold->Leave();
+            poold->Close();
+        }
+        poold_server.Stop();
+        control_store.Stop();
         ::unlink(pool);
+        char locator[64];
+        std::snprintf(locator, sizeof(locator), "/dev/shm/jsfs_loc_%016llx",
+                      static_cast<unsigned long long>(fsid));
+        ::unlink(locator);
+        char mf[64];
+        std::snprintf(mf, sizeof(mf), "/dev/shm/jsfs_pool_%016llx",
+                      static_cast<unsigned long long>(fsid));
+        ::unlink(mf);
     }
 };
 
@@ -269,12 +320,13 @@ uint64_t NextFsid()
     return (static_cast<uint64_t>(::getpid()) << 32) | (++counter);
 }
 
-void MakeConfig(jsfs_config_t* cfg, uint64_t fsid)
+void MakeConfig(jsfs_config_t* cfg, uint64_t fsid, const std::string& store_addr)
 {
     std::memset(cfg, 0, sizeof(*cfg));
     cfg->struct_size = sizeof(jsfs_config_t);
     cfg->abi_version = JSFS_ABI_VERSION;
     cfg->fsid = fsid;
+    std::snprintf(cfg->store_url, sizeof(cfg->store_url), "%s", store_addr.c_str());
 }
 
 std::vector<uint8_t> Pattern(uint64_t size, uint8_t seed)
@@ -296,14 +348,14 @@ JSFS_TEST(cabi_init_uninit)
 
     JSFS_CHECK_EQ(jsfs_init(nullptr), JSFS_EINVAL);
     jsfs_config_t cfg;
-    MakeConfig(&cfg, fsid);
+    MakeConfig(&cfg, fsid, fixture.store_addr);
     cfg.abi_version = JSFS_ABI_VERSION + 1;
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_EINVAL);
-    MakeConfig(&cfg, fsid);
+    MakeConfig(&cfg, fsid, fixture.store_addr);
     cfg.fsid = 0;
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_EINVAL);
 
-    MakeConfig(&cfg, fsid);
+    MakeConfig(&cfg, fsid, fixture.store_addr);
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_OK);
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_EBUSY);
     jsfs_uninit();
@@ -322,9 +374,8 @@ JSFS_TEST(cabi_open_close)
     Gva ino = fixture.AuthorFile("data.bin", 4096, "hello", 5);
     JSFS_CHECK(!ino.IsZero());
 
-    ::setenv("JSFS_RANK", "1", 1);
     jsfs_config_t cfg;
-    MakeConfig(&cfg, fsid);
+    MakeConfig(&cfg, fsid, fixture.store_addr);
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_OK);
 
     jsfs_file_t* file = nullptr;
@@ -341,7 +392,6 @@ JSFS_TEST(cabi_open_close)
     JSFS_CHECK_EQ(fixture.SessionRefs(ino), 0u);
 
     jsfs_uninit();
-    ::unsetenv("JSFS_RANK");
     fixture.Cleanup();
 }
 
@@ -356,9 +406,8 @@ JSFS_TEST(cabi_read_flow)
     Gva ino = fixture.AuthorFile("big.bin", kOffset, pattern.data(), kLen);
     JSFS_CHECK(!ino.IsZero());
 
-    ::setenv("JSFS_RANK", "1", 1);
     jsfs_config_t cfg;
-    MakeConfig(&cfg, fsid);
+    MakeConfig(&cfg, fsid, fixture.store_addr);
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_OK);
 
     jsfs_file_t* file = nullptr;
@@ -411,7 +460,6 @@ JSFS_TEST(cabi_read_flow)
 
     JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
     jsfs_uninit();
-    ::unsetenv("JSFS_RANK");
     fixture.Cleanup();
 }
 
@@ -423,9 +471,8 @@ JSFS_TEST(cabi_write_flow)
     Gva ino = fixture.AuthorFile("out.bin", 0, nullptr, 0);
     JSFS_CHECK(!ino.IsZero());
 
-    ::setenv("JSFS_RANK", "1", 1);
     jsfs_config_t cfg;
-    MakeConfig(&cfg, fsid);
+    MakeConfig(&cfg, fsid, fixture.store_addr);
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_OK);
 
     jsfs_file_t* file = nullptr;
@@ -490,7 +537,6 @@ JSFS_TEST(cabi_write_flow)
 
     JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
     jsfs_uninit();
-    ::unsetenv("JSFS_RANK");
     fixture.Cleanup();
 }
 
@@ -504,9 +550,8 @@ JSFS_TEST(cabi_refresh_stale)
     Gva ino = fixture.AuthorFile("grow.bin", 0, pattern.data(), kLen);
     JSFS_CHECK(!ino.IsZero());
 
-    ::setenv("JSFS_RANK", "1", 1);
     jsfs_config_t cfg;
-    MakeConfig(&cfg, fsid);
+    MakeConfig(&cfg, fsid, fixture.store_addr);
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_OK);
 
     jsfs_file_t* file = nullptr;
@@ -541,7 +586,6 @@ JSFS_TEST(cabi_refresh_stale)
 
     JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
     jsfs_uninit();
-    ::unsetenv("JSFS_RANK");
     fixture.Cleanup();
 }
 

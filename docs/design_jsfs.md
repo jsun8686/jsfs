@@ -132,7 +132,7 @@ JSFS 的目标：**以 ralloc 单池的 GVA 统一编址为唯一权威存储，
 - ralloc 所有分配尺寸 2MiB 对齐（`SMEM_RALLOC_SIZE_ALIGNMENT`）；JSFS 数据 chunk 默认 2MiB，元数据槽 4KiB、页 16KiB 为池内子分配。
 - **GVA 禁止 CPU 解引用**（底座契约）：Host 访问池内存一律经由 `IPoolBackend::GvaToLocalPtr`（仅本地槽返回有效指针）或 copy 引擎。
 - 单进程只能加入一个 ralloc 池（底座现状）：JSFS 池即该进程唯一的池；训练进程的 tensor 分配与文件数据共享该池。
-- 设备批量拷贝统一使用底座设备批量接口（形状对齐 `smem_ralloc_device_copy_batch`）：四组数组（sources/destinations/data_sizes/batch_size），传输方向由底座按段地址自动判定，读写段允许混合；单批段数受底座单次 kernel 启动段数上限约束，超限由 adapter 分批递交。
+- 设备批量拷贝统一使用 `DeviceBatchDesc` 四组数组（sources/destinations/data_sizes/batch_size）：整体递交，传输方向由后端按段地址自动判定，读写段允许混合，单批段数超限由引擎分轮递交。
 - 应用契约：同一文件同一时刻至多一个写操作者（文件读写不加锁）；目录级跨 daemon 并发写由 daemon 元数据写锁防护；违反契约的并发行为未定义（文档明示）。
 
 ### 2.6 POSIX 子集
@@ -157,17 +157,14 @@ graph TB
         SDK["client 模块<br/>C ABI + plan 编译 + 批量递交"]
         D["FUSE daemon<br/>inode_cache(分层验证) + fuse_ops + data_host"]
         CP["control 模块<br/>cluster + lock"]
-        SS["store_service<br/>KV+lease（独立进程或与 leader 同进程）"]
+        SS["store_service<br/>KV+lease（独立进程）"]
+        PD["jsfs_poold<br/>池服务（独立进程）：池生命周期/rank 租约/集中分配"]
         FUSE["/dev/fuse"]
     end
 
     subgraph Pool["JSFS 单池（固定 pool id）"]
         HW["HOST 窗（DRAM）<br/>superblock / MetaBlock / 目录页 / 数据块"]
         DW["DEVICE 窗（HBM，可选）<br/>热数据块"]
-    end
-
-    subgraph Base["memfabric ralloc（用户安装部署）"]
-        RA["smem_ralloc<br/>extend / copy / device_copy_batch"]
     end
 
     PY --> SDK --> PB2[IPoolBackend]
@@ -177,13 +174,17 @@ graph TB
     D --> CP
     PB1 --> MF["mf_adapter"]
     PB2 --> MF
-    MF --> RA --> HW
-    PB1 -.无卡开发/单测.-> SH["posix_shm_adapter"] -.-> SHM["/dev/shm 模拟池"]
-    PB2 -.-> SH
+    MF --> DW2["DeviceWheel（AIV kernel 单边递交）"] --> DW
+    PB1 --> SH["posix_shm_adapter"]
+    PB2 --> SH
+    SH --> SHM["/dev/shm 共享池（WSL 全链路默认）"]
+    PB1 --> PD
+    PB2 --> PD
 ```
 
 - **控制面 = host CPU**：元数据操作全部是 daemon/SDK 内 CPU 逻辑对池内块的直接读写，无 MDS、无元数据 RPC。
-- **数据面 = NPU 直驱**：训练进程经 `IPoolBackend::DeviceBatchCopy`（mf_adapter 转调 `smem_ralloc_device_copy_batch`）提交四组数组，host 只入队，异步由 stream 表达。
+- **数据面 = NPU 直驱**：训练进程经 `IPoolBackend::DeviceBatchCopy` 提交四组数组，mf_adapter 编译段表并经 DeviceWheel（AIV kernel）单边递交，host 只入队，异步由 stream 表达。
+- **池服务 = jsfs_poold（独立进程）**：池生命周期（create）、join 注册与 rank 槽租约分配（lease 保活 + 超时回收）、集中空间分配（GVA 编址）；与 jsfs_store（锁/记录/失效/成员）职责正交，进程互不依赖。
 
 ### 3.2 分层设计与模块划分
 
@@ -193,17 +194,17 @@ graph TB
 jsfs/
 ├── docs/design_jsfs.md                    # 本设计文档
 ├── include/
-│   └── jsfs.h                             # 唯一对外 C 头：版本/错误码/11 函数/全部类型
+│   └── jsfs.h                             # 唯一对外 C 头：版本/错误码/8 函数/全部类型（无锁 API）
 ├── python/                                # 训练推理入口（独立 wheel）
 │   ├── jsfs_module.cc                     # pybind11 绑定 C ABI（host 轮读写）
 │   ├── setup.py                           # pip wheel 打包（JSFS_BUILD 指向静态库）
 ├── script/                                # 版本生命周期：构建/打包/安装
 │   ├── build_and_pack.sh                  # 一键构建 + install 归集 + wheel + .run 打包
 │   ├── run_pkg_maker/                     # run_header.sh make_run.sh install.sh uninstall.sh selftest.sh
-│   └── cluster/bootstrap.sh               # 拉起 jsfs_store + 可选 mkfs 注册池记录
+│   └── cluster/bootstrap.sh               # 拉起 jsfs_store + jsfs_poold + 可选 mkfs 注册池记录
 ├── deploy/                                # 运行生命周期：挂载/卸载/状态/清理
 │   ├── jsfs-mount.sh  jsfs-umount.sh  jsfs-status.sh  selftest.sh
-│   ├── systemd/jsfs-daemon@.service  jsfs-store.service
+│   ├── systemd/jsfs-daemon@.service  jsfs-store.service  jsfs-poold.service
 │   └── cluster/teardown.sh
 ├── src/
 │   ├── common/
@@ -211,8 +212,9 @@ jsfs/
 │   │   └── src/                           # gva.cc status.cc crc32c.cc log.cc
 │   ├── pool/                              # 数据面内存池抽象（内部适配接口）
 │   │   ├── include/                       # pool_backend.h pool_registry.h
-│   │   ├── mf_adapter/                    # mf_pool_backend.cc/.h  mf_stream.cc
-│   │   └── posix_shm_adapter/             # shm_pool_backend.cc/.h
+│   │   ├── mf_adapter/                    # mf_pool_backend + device/（DeviceWheel、eid_conf）
+│   │   ├── posix_shm_adapter/             # shm_pool_backend（WSL 全链路默认）
+│   │   └── pool_service/                  # 池服务：pool_server + poold_client（jsfs_poold bin）
 │   ├── meta/                              # 池内权威元数据
 │   │   ├── include/                       # layout.h meta_access.h dir_tree.h extent_tree.h allocator.h
 │   │   └── src/                           # superblock.cc metablock.cc dir_tree.cc extent_tree.cc
@@ -224,53 +226,58 @@ jsfs/
 │   │   └── store_service/                 # store_service.cc kv_lease.cc server.cc（jsfs_store bin）
 │   ├── daemon/                            # FUSE daemon
 │   │   ├── fuse_ops.cc  inode_cache.cc  data_host.cc
-│   │   ├── session.cc  daemon_control.cc  main.cc
+│   │   ├── invalidator.cc  daemon_core.cc  main.cc
 │   └── client/                            # SDK 实现（对外仅 include/jsfs.h）
-│       ├── fs_client.cc  stream_mgr.cc
+│       ├── fs_client.cc  stream_mgr.cc  session.cc
 │       └── npu/                           # plan_builder.cc npu_io.cc cabi.cc
+├── tools/                                 # mkfs + jsfs_bench + mf_rank_probe（真机双 rank 递交探针）
 ├── tests/
-│   ├── unit/                              # 只链接 posix_shm_adapter
-│   ├── integration/                       # 多进程共享（shm 模拟多 rank）
-│   └── npu_it/                            # 真机测试（可选目标，机型 A2/A3/A5 等）
+│   ├── unit/                              # 单测（池语义经 in-process PoolServer）
+│   ├── integration/                       # 多进程互操作 + run_mf_pool_it.sh（真机门控）
+│   └── support/                           # jsfs_test.h pool_env.h meta_fixture.h
 ├── examples/                              # 只准 #include <jsfs.h> 或 import jsfs
-│   ├── posix_mount/  npu_training/  aicore_operator/  py_training.py
-├── CMakeLists.txt                         # JSFS_WITH_MF / JSFS_WITH_NPU / JSFS_BUILD_TESTS
-└── cmake/                                 # FindLibFuse3.cmake FindMfSmem.cmake CANN.cmake
+│   └── py_training.py
+├── CMakeLists.txt                         # JSFS_WITH_MF / JSFS_BUILD_TESTS / JSFS_WITH_PYTHON
+└── cmake/                                 # FindLibFuse3.cmake CANN.cmake
 ```
 
 **依赖方向（单向，CI 校验）**：
 
 ```
-client ─┬─> meta ──> pool(内部适配接口) ─┬─> mf_adapter ──> host 轮（memcpy）/ AIV 设备轮（libascendcl+libhcomm）
-daemon ─┤                               └─────> posix_shm_adapter ──> POSIX shm（单测回归参照）
-control ┘                     common（横切，无业务依赖）
+client ─┬─> meta ──> pool(内部适配接口) ─┬─> mf_adapter ──> DeviceWheel（AIV 设备轮，libascendcl+libhcomm）
+daemon ─┤                               ├─────> posix_shm_adapter ──> POSIX shm（WSL 全链路默认）
+control ┘                               └─────> pool_service（jsfs_poold：rank 租约 + 集中分配）
+                     common（横切，无业务依赖）
 ```
 
-**CMake targets**：`jsfs_common / jsfs_pool / jsfs_pool_mf / jsfs_pool_shm / jsfs_meta / jsfs_control / jsfs_daemon(bin) / jsfs_client / jsfs_tools`；`python/` 与 `examples/aicore_operator` 为可选目标。默认全链路（mkfs/daemon/SDK）跑 mf_adapter host 轮；`JSFS_WITH_MF=ON` 额外编译 AIV 设备轮（CANN 环境）。
+**CMake targets**：`jsfs_common / jsfs_pool / jsfs_pool_mf / jsfs_pool_shm / jsfs_pool_service(jsfs_poold bin) / jsfs_meta / jsfs_control(jsfs_store bin) / jsfs_daemon(bin) / jsfs_client / jsfs_mkfs / jsfs_bench / mf_rank_probe`；`python/` 为可选目标。WSL 全链路（mkfs/daemon/SDK/测试）默认走 `posix_shm` 后端（记录 backend 字段决定，经 poold 分配）；`JSFS_WITH_MF=ON` 编译 AIV 设备轮（CANN 环境，真机数据面唯一执行形态）。
 
 ### 3.3 核心决策记录
 
 | ID | 决策 | 内容与理由 |
 | --- | --- | --- |
-| D1 | 对外面收敛 | C 单头（`jsfs.h`，11 函数）+ Python wheel；host 应用走 FUSE 内核路径，不使用 SDK；SDK 只服务 NPU 进程 |
+| D1 | 对外面收敛 | C 单头（`jsfs.h`，8 函数，无锁 API）+ Python wheel；host 应用走 FUSE 内核路径，不使用 SDK；SDK 只服务 NPU 进程 |
 | D2 | 元数据权威 | 池内 MetaBlock 即权威；无 MDS、无 journal；更新=直接写池内块 |
 | D3 | 缓存模式 | 分层验证：本地块逐次 probe；远端块 TTL-first + 可选后台 probe；控制操作永远重验证；strict 模式逐次 probe |
 | D4 | 单池 | 固定 pool id；`create(maxDramSize, maxHbmSize)` 双窗；回避底座多池搁置问题 |
 | D5 | 元数据格式 | 定长、小端、显式保留字段；所有引用为 GVA；NPU 可直读解析（禁止序列化 C++ 对象内存布局） |
-| D6 | 池解耦 | `IPoolBackend` 内部适配接口 + `DeviceBatchDesc` 四组数组形状 + mf/posix_shm 双 adapter；mf 为自研轻量池（借鉴 memfabric GVA 编址 + dsa_rmt 批量递交机制），上层零底座头依赖 |
+| D6 | 双后端解耦 | `IPoolBackend` 内部适配接口 + `DeviceBatchDesc` 四组数组形状 + posix_shm/mf 双 adapter；posix_shm 为纯 shm memcpy 实现（WSL 全链路验证路径），mf 为 NPU 算子直驱数据面（设备轮唯一形态，无 host memcpy 回退）；空间分配统一经 jsfs_poold 集中执行，上层零底座头依赖 |
 | D7 | 控制面自研 | store_service（KV+lease）+ cluster（成员/leader）+ lock（fencing，daemon 内部）；正确性链路不经过它们 |
 | D8 | 写协议与崩溃一致性 | prepare→submit→commit 两阶段；无 journal：块内 sequence+CRC、superblock A/B、valid bitmap 兼作数据崩溃标记、重挂载修复扫描 |
 | D9 | inode 地址策略 | inode_id = MetaBlock GVA；V1 inode GVA 永久 quarantine 不复用；数据块安全等待后可复用 |
+| D10 | 池服务化 | 独立池服务进程 jsfs_poold（FAR 端单实例，默认端口 7789）持有池生命周期（POOL_CREATE）、join 注册与 rank 槽租约分配（自动/指定 + lease 保活 + 超时回收）、集中空间分配（GVA 公式编址）；SDK/daemon 作为 NEAR 端经 RPC 申请空间，同节点多进程 rank 冲突由服务端互斥消除 |
+| D11 | 发现必填 | `store_url` 为 SDK/daemon/mkfs 唯一发现入口（`pool:<fsid>` 记录 4 段：`data_dir|super_a|backend|poold_addr`）；backend 唯一来源为池记录（mkfs `--backend` 写入，默认 posix_shm）；删除 JSFS_RANK/JSFS_DATA_DIR/JSFS_BACKEND 环境变量回退，`JSFS_DEVICE_ID` 独立语义（进程绑定 NPU 物理卡号，mf 必填） |
 
 ### 3.4 多节点多卡部署模型
 
 | 部署项 | 基线 | 说明 |
 | --- | --- | --- |
-| FUSE daemon | 每计算节点 1 个（每挂载点 1 实例） | 控制面唯一常驻；加入单池为 NEAR |
-| 训练/推理进程 | 每进程 `jsfs_init` 加入同一单池 | 进程即池成员；tensor 与文件共享池 |
-| store_service | 独立进程（生产建议 3 实例冷备）或与 leader daemon 同进程 | 自研 KV+lease；bootstrap 发现/成员/锁底座 |
-| FAR 节点 | 内存贡献 rank（不运行 FS 语义） | 容量供给；`smem_ralloc_extend_remote_mem` 选点落此 |
-| 挂载顺序 | bootstrap.sh：store_service → 首个 daemon（建池+mkfs，若未初始化）→ 其余 daemon join → mount | 池首建单并发（底座契约） |
+| FUSE daemon | 每计算节点 1 个（每挂载点 1 实例） | 控制面唯一常驻；加入单池为 NEAR；rank 经 jsfs_poold join 自动分配 |
+| 训练/推理进程 | 每进程 `jsfs_init` 加入同一单池 | 进程即池成员；rank 经 jsfs_poold join 自动分配；tensor 与文件共享池 |
+| store_service | 独立进程 jsfs_store（默认端口 7788，生产建议 3 实例冷备） | 自研 KV+lease；bootstrap 发现/成员/锁/失效底座 |
+| jsfs_poold | 独立进程（FAR 端单实例，默认端口 7789） | 池生命周期、rank 槽租约、集中空间分配；与 store 正交 |
+| FAR 节点 | 内存贡献 rank（不运行 FS 语义） | 容量供给；池带分布落此 |
+| 挂载顺序 | bootstrap.sh：jsfs_store → jsfs_poold → mkfs（POOL_CREATE + 格式化 + 注册 `pool:<fsid>` 记录 4 段）→ 各 daemon join（经 poold 取 rank）→ mount | 三件套（store/poold/daemon）；池首建单并发 |
 
 ### 3.5 控制面与数据面交互矩阵
 
@@ -558,20 +565,20 @@ public:
 };
 ```
 
-`DeviceBatchDesc` 形状与 `smem_ralloc_batch_copy_params_t` 一致：四组数组整体递交，传输方向由底座按段地址自动判定，读写段允许混合，单批超限由 adapter 分批递交。`LocalView` 仅本地槽返回有效指针，远端槽返回失败。
+`DeviceBatchDesc` 四组数组整体递交，传输方向由后端按段地址自动判定，读写段允许混合，单批超限由引擎分轮递交。`LocalView` 仅本地槽返回有效指针，远端槽返回失败。
 
-**`pool/include/pool_registry.h`**：`CreatePoolBackend(std::string_view name)`，按配置名创建 adapter（"mf" / "posix_shm"）。
+**`pool/include/pool_registry.h`**：`CreatePoolBackend(std::string_view name)`，按池记录 backend 字段创建 adapter（"posix_shm" / "mf"）。
 
 **adapter 映射**：
 
-| 接口 | mf_adapter（自研轻量池，正式交付） | posix_shm_adapter（开发/CI 回归参照） |
+| 接口 | posix_shm_adapter（WSL 全链路默认） | mf_adapter（真机数据面，设备轮唯一形态） |
 | --- | --- | --- |
-| Join | 单池文件 create/attach（双带 GVA + rank 槽 + rank 元数据区 + 状态页） | /dev/shm 建池，进程号模拟 rank |
-| Allocate | 池内 per-rank bump 分配（host/device 双窗） | shm 内 bump 分配（模拟 rank 槽） |
-| GvaToLocalPtr | 本地槽直返指针，远端槽拒绝 | 直接返回本地指针 |
-| Copy / BatchCopy | 池文件内段拷贝（任意 rank，host 轮） | memcpy / 循环 memcpy |
-| DeviceBatchCopy | 批量段表引擎（见下） | 循环 memcpy 模拟 |
-| Wait / Shutdown | 状态页 drain / 资源清理 | 资源清理 |
+| Join | /dev/shm 建池（`jsfs_shm_<fsid>`）；world/rank/dram/hbm 全部取自 poold join 响应 | 单池文件 create/attach（双带 GVA + rank 槽 + rank 元数据区 + 状态页）+ DeviceWheel attach |
+| Allocate | 转发 poold Alloc（集中分配） | 转发 poold Alloc + device 带 HBM arena 登记 + 池代次递增（指纹失效） |
+| GvaToLocalPtr | 本地槽返回有效指针，远端槽拒绝 | host 带本地槽 map 指针（own-rank）；device 带经 DeviceWheel ArenaPtr（HBM 指针） |
+| Copy / BatchCopy | memcpy / 循环 memcpy（本地池文件内） | 池文件内段拷贝（host 槽） |
+| DeviceBatchCopy | 循环 memcpy 模拟（语义同构） | 批量段表引擎 → DeviceWheel 递交（见下） |
+| Wait / Shutdown | 资源清理 | 状态页 drain / 资源清理 |
 
 **批量段表引擎**（`DeviceBatchCopy`，四组数组一次递交，借鉴 dsa_rmt 递交机制）：
 
@@ -579,17 +586,17 @@ public:
 - **分轮发布**：按固定轮大小（1024 段/轮）分轮执行，批量段数无上界；
 - **界护**：在途段数上限（4096）准入门控，超限返回 EAGAIN，`Wait` drain 后放行；
 - **状态页**：池内 per-rank 4KiB 页，记录最近 32 张批量工单（段完成/失败计数、轮次、错误段定位、完成时间戳），submit 与完成解耦，SDK 轮询查询；
-- **指纹短路**：段表指纹（源/目的/尺寸哈希）+ 池代次绑定，重复递交跳过校验与映射重建；
-- **双轮**：host 轮（memcpy，任意 rank 直达，WSL/CI 可验）与设备轮（AIV kernel 单边递交，`JSFS_WITH_MF=ON`）；两轮共用引擎语义与状态页协议，测试用例集同构。
+- **指纹短路**：段表指纹（源/目的/尺寸哈希）+ 池代次绑定（Allocate 递增代次使指纹失效），重复递交跳过校验与映射重建；
+- **执行器**：DeviceWheel（AIV kernel 单边递交）为唯一执行形态；posix_shm 后端以循环 memcpy 模拟，语义与状态页协议同构，测试用例集同构。
 
-**双轮部署形态**：
+**后端部署形态**：
 
-- host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。bootstrap 双模式：配置 store 地址时连接 store_service 读 `pool:<fsid>` 记录（`data_dir|super_a`，mkfs `--store` 时注册）——SDK 经 `jsfs_config_t.store_url`（`host:port`）取 data_dir（rank 经 `JSFS_RANK` 环境变量指定，默认 1），daemon 经 `--store` 取 data_dir 与 superblock 位置（免 locator 文件）；未配置时读池文件头/locator 文件发现参数（world/dram/hbm），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）。
-- 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，`device/eid_conf.cc`：兼容平文本——每行 32 hex、按 rank 序，与 hccl_rootinfo.json——按 rank_list 次序取 device 块内首个 addr_type=EID 的 addr）。
+- posix_shm（WSL 全链路默认）：单池单文件 `{data_dir}/jsfs_shm_<fsid>`，同节点所有进程 mmap 同一文件；mkfs（经 poold POOL_CREATE + 临时 rank Join 格式化）、daemon（每挂载点一个）、SDK（每进程一个）各自 poold Join 得 rank 后 backend Join；跨 rank 段 = 同文件不同偏移 memcpy。发现链唯一：`store_url` → `pool:<fsid>` 记录（`data_dir|super_a|backend|poold_addr` 4 段）→ poold POOL_JOIN（得 rank/world/dram/hbm）→ backend Join。
+- mf（真机，`JSFS_WITH_MF=ON` 编译）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，`device/eid_conf.cc`：兼容平文本——每行 32 hex、按 rank 序，与 hccl_rootinfo.json——按 rank_list 次序取 device 块内首个 addr_type=EID 的 addr）。
 - 通道拓扑：单 endpoint（本地 EID，UB_CTP）+ 单 multi-channel 实体（`asc::make_multi_channel_handle`，count = world−1，共享 Jetty；对偶规则 pair (i,j) 低序 CLIENT、高序侧 SERVER，端口/命名对称公式）。组内通道归实体所有、只能经实体使用：kernel 接收实体 device 地址，从 owned 句柄区（实体布局 {24B 头 + remote_info×N + ChannelHandle×N}）原位 GM 读句柄按 channel_idx 路由；host 不回读句柄、不对组内通道做独立操作，销毁统一走 `destroy_multi_channel_handle`。
-- 递交模型：单次 kernel launch 处理整轮混合 peer 段表（段表 32B/段：{dst, src, len, dir, channel_idx}，host 按 peer 排序）；kernel 内按通道分相执行——SIMT 批句柄建立即绑定单通道（"Every lane must pass the same channel"），一个批无法表达混通道轮次，故逐相切换批句柄；相内 1024-lane 并行构造 WQE、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}；own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达。launch 次数由 P（peer 数）摊到 1，commit 仍逐相一次。
-- 设备轮配置项（环境变量）：`JSFS_MF_FATBIN`（fatbin 路径，必填）、`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`（默认 libascendcl.so / libhcomm.so）、`JSFS_DEVICE_ID`（默认取 rank）、`JSFS_MF_BLOCKDIM`（默认 8）、`JSFS_MF_LINK_TIMEOUT_MS`（默认 60000）。
-- 编译矩阵：设备轮 host 代码默认零 CANN 头依赖（全 dlsym，含无 asccomm 头时的通道 dlsym 回退路径），无卡环境仅 dlopen 失败返回 ENODEV；`JSFS_WITH_MF=ON` 且存在 `ASCEND_HOME_PATH` + asccomm 头时：`JSFS_MF_CANN=1` 激活实体路径（include asccomm/asccomm_host.h，链接 libascendcl）并经 ascendc_fatbin_library 编译 kernel。
+- 递交模型：单次 kernel launch 处理整轮混合 peer 段表（段表 32B/段：{dst, src, len, dir, channel_idx}，host 按 peer 排序）；kernel 内按通道分相执行——SIMT 批句柄建立即绑定单通道（"Every lane must pass the same channel"），一个批无法表达混通道轮次，故逐相切换批句柄；相内 1024-lane 并行构造 WQE、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}；own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达；跨 rank host 段经对端通道递交（对端 host 带 URMA 映射地址）。launch 次数由 P（peer 数）摊到 1，commit 仍逐相一次。
+- 运行时配置项（环境变量，mf 后端）：`JSFS_DEVICE_ID`（进程绑定 NPU 物理卡号，必填）、`JSFS_MF_FATBIN`（fatbin 路径，必填）、`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`（默认 libascendcl.so / libhcomm.so）、`JSFS_EID_CONF`（EID 配置）、`JSFS_MF_BLOCKDIM`（默认 8）、`JSFS_MF_LINK_TIMEOUT_MS`（默认 60000）。
+- 编译矩阵：设备轮 host 代码默认零 CANN 头依赖（全 dlsym，含无 asccomm 头时的通道 dlsym 回退路径），无卡环境 Join 即返回 ENODEV；`JSFS_WITH_MF=ON` 且存在 `ASCEND_HOME_PATH` + asccomm 头时：`JSFS_MF_CANN=1` 激活实体路径（include asccomm/asccomm_host.h，链接 libascendcl）并经 ascendc_fatbin_library 编译 kernel。
 
 **`control/include/control_store.h` / `control/include/cluster.h` / `control/include/lock.h`**：
 
@@ -631,13 +638,32 @@ public:
 
 | 键 | 值 | 用途 |
 | --- | --- | --- |
-| `pool:<fsid>` | `data_dir|super_a`（`|` 分隔，super_a 为十六进制 GVA） | mkfs 注册；SDK store_url bootstrap 发现 data_dir；daemon `--store` bootstrap 直接获取挂载信息（不再依赖 locator 文件） |
+| `pool:<fsid>` | `data_dir|super_a|backend|poold_addr`（`\|` 分隔，super_a 为十六进制 GVA，poold_addr 为 `host:port`） | mkfs 注册；SDK store_url bootstrap 与 daemon `--store` bootstrap 的唯一发现入口（backend 与 poold 地址均取自记录） |
 | `inval:<fsid>:<ino>` | layout epoch | SDK commit / daemon 写完成发布（daemon 侧去抖合并），订阅 daemon notify 失效内核缓存 |
 | `member:<fsid>:<rank>` | endpoint | cluster 成员（LEASE，心跳续租） |
 | `leader:<fsid>:<scope>` | 空 | leader 竞选（LEASE） |
 | `lock:<fsid>:<ino>` | 空 | daemon 元数据写锁（LEASE，token 即 fencing） |
 
-store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，`--host`/`--port` 可配）；`script/cluster/bootstrap.sh` 拉起服务并可选执行 mkfs 注册池记录。多文件系统 = 多条 `pool:<fsid>` 记录，各自独立 daemon 组与键前缀，互不干扰；daemon 之间不互联，store 为唯一协调点（bootstrap/锁/失效/成员）。
+store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，`--host`/`--port` 可配）；`script/cluster/bootstrap.sh` 拉起 store 与 poold 并可选执行 mkfs 注册池记录。多文件系统 = 多条 `pool:<fsid>` 记录，各自独立 daemon 组与键前缀，互不干扰；daemon 之间不互联，store 为唯一协调点（bootstrap/锁/失效/成员）。
+
+**`pool/pool_service/`（池服务，bin `jsfs_poold`，默认端口 7789）**：
+
+```cpp
+class PoolServer {  Status Start(host, port); ... };        // 池生命周期 + 会话表 + 100ms sweep
+class PooldClient {                                        // NEAR 端客户端（rank 租约持有者）
+    Status Create(fsid, world, max_dram, max_hbm);         // POOL_CREATE（幂等，已存在返回 Eexists）
+    Status Join(fsid, requested_rank, ttl_ms);             // POOL_JOIN（0xFFFFFFFF 自动选槽；返回 rank/world/dram/hbm）
+    Status Leave();                                        // POOL_LEAVE
+    Status Alloc(media, size_2m_aligned, GvaInfo* out);    // POOL_ALLOC（集中分配，GVA 公式编址）
+    uint32_t rank(); uint32_t world(); uint64_t max_dram(); uint64_t max_hbm();
+};
+```
+
+- 协议：复用 control 帧格式，opcode `kOpPoolCreate=0x0201 / kOpPoolJoin=0x0202 / kOpPoolRenew=0x0203 / kOpPoolLeave=0x0204 / kOpPoolAlloc=0x0205 / kOpPoolInfo=0x0206`；响应携带小端 TLV 字段。
+- rank 槽租约：join 占槽（rank_owner 互斥，冲突 Ebusy）、后台 renew 线程 ttl/3 续租、超时 sweep 回收（100ms 周期）后 rank 可再分配。
+- GVA 编址：host 带 `0x280000000000 + rank*max_dram + used`，device 带 `0x100000000000 + rank*max_hbm + used`；max_dram/max_hbm 即每 rank 槽容量。
+- 集中分配：`Alloc` 校验 size 2M 对齐与槽容量（超容量 Enospc、参数非法 Einval、会话过期 Estale），分配记账在服务端，双后端（posix_shm/mf）均经 `PoolConfig.poold` 注入客户端后转发。
+- `PoolConfig` 增加 `PooldClient* poold` 字段；backend `Join` 不再本地 bump。
 
 **接口语义**：
 
@@ -769,28 +795,30 @@ Status SliceReserve(uint64_t bytes);
 
 | 通路 | 载体 | 协议 | 用途 |
 | --- | --- | --- | --- |
-| FS↔池（数据面） | memfabric libmf_smem（用户安装） | smem_ralloc 系 API | extend/copy/device_copy_batch |
-| FS↔池（控制） | libmf_smem | smem_ralloc init/create/join | 单池 bootstrap；不复用其内部 RPC 作 FS 语义通道 |
+| FS↔池（数据面） | mf_adapter（AIV kernel 单边递交）/ posix_shm（shm memcpy） | 段表递交 / mmap 直达 | 跨 rank 数据搬运；posix_shm 为 WSL 同构路径 |
+| NEAR↔poold | TCP + 自研二进制帧（复用 control 帧） | POOL_CREATE/JOIN/RENEW/LEAVE/ALLOC/INFO | 池生命周期、rank 槽租约、集中空间分配 |
 | daemon/SDK↔store_service | TCP + 自研二进制帧（`control/src/frame.cc`） | GET/SET/CAS/LEASE/RENEW/RELEASE/WATCH/SCAN | bootstrap 发现、成员、锁、fencing、失效发布（含 daemon 间失效扇出） |
 | FUSE | /dev/fuse（libfuse3 lowlevel） | 内核协议 | Host POSIX 应用 |
 
 ### 5.2 控制面、数据面分离
 
 - 控制面（host CPU）：元数据操作、缓存、集群、锁——全部 JSFS 自有代码与协议；daemon 之间不互联，store_service 为唯一协调点。
-- 数据面（NPU 直驱）：`IPoolBackend` 一层之后完全是底座引擎（mf_adapter→SDMA/DEVICE_RDMA），JSFS 不触碰数据。
-- store_service 可停：停用后系统退化为 probe-only 模式，功能完整，仅丢失失效 hint 提速与元数据互斥（单写契约兜底）。
+- 数据面（NPU 直驱）：`IPoolBackend` 一层之后是设备引擎（mf_adapter→DeviceWheel→AIV kernel 单边递交），JSFS 不触碰数据。
+- 池服务（jsfs_poold）：池生命周期、rank 租约与集中分配的权威；与 store 职责正交、进程独立。
+- store_service 可停：停用后系统退化为 probe-only 模式，功能完整，仅丢失失效 hint 提速与元数据互斥（单写契约兜底）。poold 不可停：池分配与 rank 语义依赖其在线（mkfs 时已定型池参数，稳态读路径不经 poold）。
 
 ### 5.3 资源生命周期
 
 | 资源 | 创建 | 释放 | 兜底 |
 | --- | --- | --- | --- |
-| 池（单池） | 首个 daemon `Join`（create） | 集群级 destroy（独立管理操作，非 FS free） | — |
-| slice | `Allocate`（NEAR 本地/远端） | V1 不归还底座；FS 内复用 | 进程退出 slice 随池生命周期 |
+| 池（单池） | mkfs 经 poold POOL_CREATE | 集群级 destroy（独立管理操作，非 FS free） | — |
+| rank 槽租约 | poold POOL_JOIN（renew ttl/3 保活） | POOL_LEAVE / 租约 TTL 超时 sweep 回收 | 同节点多进程互斥由服务端保证 |
+| slice | `Allocate`（poold 集中分配） | V1 不归还池；FS 内复用 | 进程退出 slice 随池生命周期 |
 | MetaBlock/页 | 分配器（4KiB/16KiB） | unlink→quarantine（inode 永久） | 修复扫描 |
 | 数据块 | prepare/写路径 | DELETING→quarantine→freelist | 修复扫描 |
 | SDK 会话 | jsfs_open | jsfs_close | io_lease TTL（30s） |
 | 平坦段表 | open/refresh 编译 | refresh 替换/会话结束 | stream 序 |
-| 锁 | Acquire | Release / TTL | lease 过期 |
+| 锁 | Acquire | Release（先删 lease 再收续租线程）/ TTL | lease 过期 |
 | bounce 缓冲 | daemon 启动注册（如 512MiB） | daemon 退出 | 信号量限流防打满 |
 
 ---
@@ -806,6 +834,7 @@ Status SliceReserve(uint64_t bytes);
 | FAR 节点失效 | 池成员事件/读写错误 | 受影响 extent 返回 EIO；新分配避开失效 rank；repair 扫描 | 单副本数据块丢失（上层负责副本） |
 | 元数据块 CRC 损坏（torn write） | 读取校验失败 | 该块标记损坏；涉及文件 EIO；repair 确认模式修复 | 该 inode 元数据可能丢失 |
 | store_service 失效 | 连接/超时 | 锁不可用（单写契约兜底）、失效 hint 停止；元数据链路照常（probe-only 降级） | 功能降级，正确性不变 |
+| jsfs_poold 失效 | 连接/超时 | 在线成员续租失败释放 rank；新分配/新 join 失败；已格式化池与稳态读路径不受影响 | 功能降级，正确性不变 |
 | NPU 卡失效 | runtime/stream 错误 | 该卡队列失败并释放会话；其他卡继续 | 远端已 commit 数据不受影响 |
 | Allocate 失败 | 返回 ENOSPC/EIO | 不修改业务元数据；换 rank 重试；slab 预取兜底 | 无部分提交 |
 | 地址与范围错误 | 段被跳过或读写错块 | plan_builder 单点构造并校验；probe 边界校验；段完成统计；不把跳过段当成功 |
@@ -867,7 +896,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 
 ## 8. 测试方案
 
-### 8.1 单元测试（posix_shm_adapter，无卡可跑）
+### 8.1 单元测试（无卡可跑）
 
 | 组 | 用例 |
 | --- | --- |
@@ -877,22 +906,27 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | allocator | slice 所有权隔离、quarantine TTL、ABA 防护、水位预取 |
 | meta_access | probe 命中/失效、torn write 注入（CRC 失败路径） |
 | cache | 分层验证：本地 probe、远端 TTL-first、过期续期、后台 probe、strict、负缓存、失效 hint |
+| pool_shm | 池语义（join/allocate/copy/跨 rank 边界/batch）——经 in-process PoolServer 集中分配 |
+| pool_service | POOL_CREATE/JOIN（rank 互斥与自动分配）/ALLOC（GVA 公式与容量）/续租/过期回收/LEAVE |
+| cabi | C ABI 全语义（init/open/submit/commit/refresh/close）——三件套 fixture（in-process store+poold+记录 4 段） |
+| mf_device | 无 JSFS_DEVICE_ID/JSFS_MF_FATBIN 的 Join 拒绝（EINVAL）、库缺失（ENODEV） |
 
-### 8.2 集成测试（多进程，shm 模拟多 rank）
+### 8.2 集成测试（多进程，三件套基线）
 
-- 多 daemon 同池：跨节点 create/lookup/unlink 可见性（probe 后一致）；统一 inode_id。
-- NPU 路径模拟：`DeviceBatchCopy` 的 shm 实现验证 plan/零段/边界/部分完成语义。
-- 锁与集群：Acquire/Renew/TTL 释放/持有者崩溃/leader 选举/成员失效检测；双 daemon 并发元数据互斥（§4.3.4）。
-- FUSE POSIX 子集：挂载全操作 + direct_io 语义 + FUSE 超时 ≤ TTL 校验。
+- in-process store + poold + mkfs（`--store`/`--poold`）+ fork daemon 的全链路互操作：跨 daemon create/lookup/unlink 可见性；统一 inode_id；SDK↔FUSE 互操作（submit/commit/refresh/失效）。
+- 双 daemon 元数据互斥（元数据写锁，§4.3.4）；daemon 各自 poold join 自动取 rank。
+- 锁与集群：Acquire/Renew/TTL 释放/持有者崩溃/leader 选举/成员失效检测。
 - 故障注入：daemon kill、store_service kill、CRC 注入、请求超时重试幂等。
-- 部署件与分发：`deploy/selftest.sh`（mount→写读→status→umount→teardown 全链路）与 `script/run_pkg_maker/selftest.sh`（.run 打包→安装→校验→卸载）纳入 ctest（jsfs.deploy / jsfs.pkg）。
-- 性能基线：`jsfs_bench`（copy=引擎批量拷吞吐、meta=Lookup/ReadBlock 延迟分位、fuse=顺序带宽与小 IO 延迟），ctest 冒烟 jsfs.bench。
+- 部署件与分发：`deploy/selftest.sh`（三件拉起→mount→写读→status→umount→teardown 全链路）与 `script/run_pkg_maker/selftest.sh`（.run 打包→安装→校验→卸载）纳入 ctest（jsfs.deploy / jsfs.pkg）。
+- 性能基线：`jsfs_bench`（copy=引擎批量拷吞吐、meta=Lookup/ReadBlock 延迟分位、fuse=顺序带宽与小 IO 延迟），ctest 冒烟 jsfs.bench（三件套 fixture）。
+- python 互操作：wheel 构建 + examples/py_training.py 端到端（it_python）。
 
-### 8.3 真机测试（npu_it，目标机型）
+### 8.3 真机测试（门控，目标机型）
 
-- 跨节点/跨 rank/跨卡数据校验；批量段数与分批递交正确性；异步执行与 stream 同步语义。
+- `test_mf_pool`（批量段表引擎 12 用例，段递交 own-rank device 带/own host↔device 语义）：无 `JSFS_MF_FATBIN`/`JSFS_DEVICE_ID` 时 ctest SKIP 77，真机带 env 全量执行。
+- `run_mf_pool_it.sh`（双进程跨 rank 段递交）：jsfs_poold + 两个 `mf_rank_probe` 进程（submit 端写 pattern 并递交、verify 端校验对端到达），同门控 77。
 - 崩溃注入：prepare 后 kill（读零回滚）、commit 后 kill（已发布）、torn superblock（A/B 择旧）。
-- 性能口径（§2.4，host 轮基线经 `jsfs_bench`：copy/meta/fuse 三 suite，真机复测同构口径）与 24h 长稳（无泄漏、无版本漂移）。
+- 性能口径（§2.4：copy/meta/fuse 三 suite）与 24h 长稳（无泄漏、无版本漂移）。
 
 ### 8.4 发布准入
 
@@ -906,11 +940,12 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 
 | 项 | 要求 |
 | --- | --- |
-| 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型）；开发/CI 可无卡（host 轮/posix_shm_adapter） |
-| 底座 | 自研轻量池 mf_adapter：host 轮零外部依赖；设备轮 JSFS_WITH_MF=ON（libascendcl/libhcomm，CANN ≥ 9.2.1 asccomm 头，仅真机环境编译） |
-| CANN | 仅可选目标编译期需要（npu/、examples/aicore_operator、npu_it）；公开头零 CANN 依赖 |
+| 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型）；开发/CI 可无卡（posix_shm 后端全链路） |
+| 后端 | posix_shm：零外部依赖（WSL 全链路默认）；mf：JSFS_WITH_MF=ON（libascendcl/libhcomm，CANN ≥ 9.2.1 asccomm 头，仅真机环境编译，设备轮唯一执行形态） |
+| 池服务 | jsfs_poold 独立进程（默认端口 7789）；mkfs `--store`/`--poold` 必填 |
+| CANN | 仅可选目标编译期需要（mf kernel、真机测试）；公开头零 CANN 依赖 |
 | FUSE | libfuse3（lowlevel API） |
-| 构建 | CMake ≥ 3.20；C++20；pybind11（python wheel，M5-C）；控制面为自研二进制帧（无 protobuf）；单测内置轻量 harness |
+| 构建 | CMake ≥ 3.20；C++20；pybind11（python wheel）；控制面/池服务为自研二进制帧（无 protobuf）；单测内置轻量 harness |
 | 平台 | Linux（aarch64 优先），glibc ≥ 2.28 |
 
 ---
@@ -940,24 +975,24 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | M1 池抽象与寻址（~2w） | `IPoolBackend` + posix_shm_adapter + `common`（Gva/Status/codec）；GVA→ptr/copy 原语 | 单测全绿；多进程"伪池"共享读写打通 |
 | M2 元数据子系统（~3w） | superblock/metablock/dir_tree/extent_tree/allocator/repair_scan；mkfs 工具 | 字节布局对照模型测试；多进程目录树共享；quarantine/ABA 用例通过 |
 | M3 FUSE daemon（~3w） | fuse_ops 全集 + inode_cache（分层验证）+ data_host 回退 + session | POSIX 子集集成测试；分层验证/TTL/strict 行为符合 §4.3.1 |
-| M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter 轻量池（GVA 编址 + 批量段表引擎：host 轮 + AIV 设备轮） | mock 全链路通过（含 daemon↔SDK 互操作）；引擎语义用例集 host 轮全绿；设备轮真机跑通同构用例 |
-| M5 控制面与 Python（~2w） | store_service/cluster/lock（自研帧）；SDK store_url bootstrap + daemon 失效链路（Invalidator，store watch 统一通道）+ daemon 元数据写锁；pybind11 wheel | 锁/成员/失效 hint 集成测试；双 daemon 元数据互斥；降级模式验证；python 示例通过 |
-| M6 真机实测与长稳（~2w） | npu_it 全套；性能三口径基线（`jsfs_bench`，host 轮已就位）；部署件（deploy/ 挂载生命周期 + `.run` 安装包已交付，systemd/真机验证进行中） | 发布准入（§8.4）全部满足 |
+| M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter（GVA 编址 + 批量段表引擎 + DeviceWheel 设备轮） | mock 全链路通过（含 daemon↔SDK 互操作）；引擎语义用例集（shm 同构）全绿；设备轮真机跑通同构用例 |
+| M5 控制面与 Python（~2w） | store_service/cluster/lock（自研帧）；SDK store_url bootstrap + daemon 失效链路（Invalidator）+ daemon 元数据写锁；pybind11 wheel | 锁/成员/失效 hint 集成测试；双 daemon 元数据互斥；降级模式验证；python 示例通过 |
+| M5+ 池服务化 | jsfs_poold（pool_service 模块：POOL_CREATE/JOIN/RENEW/LEAVE/ALLOC/INFO）+ rank 槽租约 + 集中分配 + posix_shm 转正全链路默认 + mf 设备轮唯一化 + `pool:<fsid>` 记录 4 段 + store_url 必填（env 回退删除）+ JSFS_DEVICE_ID 独立语义 | pool_service 单测（rank 互斥/自动分配/续租/过期回收/容量语义）；全部单测与集成测试切三件套基线；ctest 全绿 |
+| M6 真机实测与长稳（~2w） | 真机测试（test_mf_pool/run_mf_pool_it 门控 77）+ 性能三口径基线（`jsfs_bench`）+ 部署件（deploy/ + systemd 三单元 + `.run` 安装包含 jsfs_poold） | 发布准入（§8.4）全部满足 |
 
 **人力**：核心 2 人 × 13 周量级；关键路径为 M2→M3（元数据正确性）与 M4（数据面闭环）。
 
 ---
 
-## 附录 A：与底座接口对照
+## 附录 A：组件接口对照
 
-| JSFS 侧 | memfabric 侧符号 | 说明 |
+| 调用方 | 组件 | 说明 |
 | --- | --- | --- |
-| `IPoolBackend::Join` | `smem_ralloc_init` / `smem_ralloc_create` / `smem_ralloc_extend_*_mem` | 单池 bootstrap 与 slice 获取 |
-| `IPoolBackend::GvaToLocalPtr` | `smem_ralloc_get_mem_ptr_by_rank` + 槽有效范围校验 | 仅本地槽返回有效指针 |
-| `IPoolBackend::Copy/BatchCopy` | `smem_ralloc_copy` / `smem_ralloc_copy_batch` / `smem_ralloc_wait` | 引擎自动选路 |
-| `IPoolBackend::DeviceBatchCopy` | `smem_ralloc_device_copy_batch` | 四组数组直传，方向底座按段自判 |
-| 成员/事件 | `smem_ralloc_get_group_ranks` / `set_group_event_handler` | 池成员变化感知（FS 集群管理另用自研 store） |
-| 设备上下文 | `smem_ralloc_get_entity_id`（AICore 自发现） | aicore_operator 示例使用 |
+| mkfs/daemon/SDK | `jsfs_poold`（pool_service） | POOL_CREATE 建池；POOL_JOIN 取 rank 槽租约（renew 保活）；POOL_ALLOC 集中分配（GVA 公式编址） |
+| daemon/SDK | `jsfs_store`（control） | bootstrap 发现（`pool:<fsid>` 记录 4 段）、成员、锁（fencing）、失效发布 |
+| SDK 数据面 | `IPoolBackend::DeviceBatchCopy`（mf_adapter→DeviceWheel） | 四组数组直传，AIV kernel 单边递交，方向按段自判 |
+| WSL 全链路 | `IPoolBackend::DeviceBatchCopy`（posix_shm_adapter） | 循环 memcpy 同构语义（回归/CI） |
+| Host POSIX | `/dev/fuse`（libfuse3 lowlevel） | 内核协议路径 |
 
 ## 附录 B：评审检查清单
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=JSFS pool service
+After=network.target jsfs-store.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/jsfs/poold.env
+ExecStart=/usr/local/jsfs/latest/bin/jsfs_poold --host ${JSFS_POOLD_HOST} --port ${JSFS_POOLD_PORT}
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

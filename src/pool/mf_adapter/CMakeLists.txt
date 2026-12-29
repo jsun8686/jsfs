@@ -11,7 +11,7 @@ target_include_directories(jsfs_pool_mf PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/device
 )
-target_link_libraries(jsfs_pool_mf PUBLIC jsfs_pool_api)
+target_link_libraries(jsfs_pool_mf PUBLIC jsfs_pool_api jsfs_pool_service)
 
 if(JSFS_WITH_MF AND DEFINED ENV{ASCEND_HOME_PATH})
   set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")

@@ -34,7 +34,9 @@ void LockHandle::RenewLoop()
 {
     const uint32_t interval = ttl_ms_ / 3 == 0 ? 1 : ttl_ms_ / 3;
     while (running_.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(interval));
+        for (uint32_t waited = 0; waited < interval && running_.load(); waited += 20) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
         if (!running_.load()) {
             break;
         }
@@ -71,13 +73,14 @@ Status LockService::Release(std::unique_ptr<LockHandle> handle)
         return Status::Error(Code::Einval, "null handle");
     }
     handle->running_.store(false);
+    const uint64_t token = handle->token_;
+    const std::string key = handle->key_;
+    const Status s = store_->Release(key, token);
     if (handle->renew_thread_.joinable()) {
         handle->renew_thread_.join();
     }
-    const uint64_t token = handle->token_;
-    const std::string key = handle->key_;
     handle.reset();
-    return store_->Release(key, token);
+    return s;
 }
 
 }  // namespace jsfs::control

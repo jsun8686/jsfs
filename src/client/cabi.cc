@@ -70,18 +70,11 @@ extern "C" int32_t jsfs_init(const jsfs_config_t* cfg)
     config.flags = cfg->flags;
     config.prefetch_bytes = cfg->prefetch_bytes;
     config.stream = cfg->stream;
-    const char* dir = std::getenv("JSFS_DATA_DIR");
-    if (dir != nullptr && dir[0] != '\0') {
-        config.data_dir = dir;
+    if (cfg->store_url[0] == '\0') {
+        return JSFS_EINVAL;
     }
-    const char* rank = std::getenv("JSFS_RANK");
-    if (rank != nullptr && rank[0] != '\0') {
-        config.rank_id = static_cast<uint32_t>(std::strtoul(rank, nullptr, 0));
-    }
-    if (cfg->store_url[0] != '\0') {
-        if (!ParseStoreUrl(cfg->store_url, &config.store_host, &config.store_port)) {
-            return JSFS_EINVAL;
-        }
+    if (!ParseStoreUrl(cfg->store_url, &config.store_host, &config.store_port)) {
+        return JSFS_EINVAL;
     }
 
     std::unique_ptr<jsfs::client::Session> session;

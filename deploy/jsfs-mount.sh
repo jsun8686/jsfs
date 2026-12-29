@@ -4,16 +4,10 @@ set -e
 FSDI=""
 MOUNT=""
 STORE=""
-RANK=0
-WORLD=4
-DATA_DIR="/dev/shm"
-HBM=268435456
-DRAM=536870912
 PID_DIR=${JSFS_PID_DIR:-/tmp}
 
 show_help() {
-    echo "Usage: $0 --fsid <id> --mount <dir> --store <host:port> [--rank N] [--world N]"
-    echo "                 [--data-dir path] [--hbm bytes] [--dram bytes]"
+    echo "Usage: $0 --fsid <id> --mount <dir> --store <host:port>"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -21,11 +15,6 @@ while [ "$#" -gt 0 ]; do
         --fsid) FSDI="$2"; shift 2 ;;
         --mount) MOUNT="$2"; shift 2 ;;
         --store) STORE="$2"; shift 2 ;;
-        --rank) RANK="$2"; shift 2 ;;
-        --world) WORLD="$2"; shift 2 ;;
-        --data-dir) DATA_DIR="$2"; shift 2 ;;
-        --hbm) HBM="$2"; shift 2 ;;
-        --dram) DRAM="$2"; shift 2 ;;
         --help) show_help; exit 0 ;;
         *) echo "Unknown argument: $1"; show_help; exit 1 ;;
     esac
@@ -66,9 +55,8 @@ fi
 mkdir -p "${MOUNT}"
 
 PID_FILE="${PID_DIR}/jsfs_daemon_${FSDI}.pid"
-nohup "${DAEMON_BIN}" --mount "${MOUNT}" --fsid "${FSDI}" --rank "${RANK}" \
-    --world "${WORLD}" --data-dir "${DATA_DIR}" --hbm "${HBM}" --dram "${DRAM}" \
-    --store "${STORE}" >/dev/null 2>&1 &
+nohup "${DAEMON_BIN}" --mount "${MOUNT}" --fsid "${FSDI}" --store "${STORE}" \
+    >/dev/null 2>&1 &
 echo $! >"${PID_FILE}"
 
 i=0

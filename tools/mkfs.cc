@@ -7,6 +7,7 @@
 #include "layout.h"
 #include "meta_access.h"
 #include "pool_registry.h"
+#include "poold_client.h"
 #include "store_client.h"
 #include "superblock.h"
 
@@ -48,8 +49,9 @@ int main(int argc, char** argv)
     uint64_t dram = 512ull * 1024 * 1024;
     uint64_t hbm = 0;
     const char* data_dir = "/dev/shm";
-    const char* backend_name = "mf";
+    const char* backend_name = "posix_shm";
     const char* store_addr = nullptr;
+    const char* poold_addr = nullptr;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--fsid") == 0) {
             if (!ParseUint64(argv[i + 1], &fsid)) {
@@ -73,13 +75,45 @@ int main(int argc, char** argv)
             backend_name = argv[i + 1];
         } else if (std::strcmp(argv[i], "--store") == 0) {
             store_addr = argv[i + 1];
+        } else if (std::strcmp(argv[i], "--poold") == 0) {
+            poold_addr = argv[i + 1];
         }
     }
-    if (fsid == 0) {
+    if (fsid == 0 || store_addr == nullptr || poold_addr == nullptr) {
         std::fprintf(stderr,
-                     "usage: mkfs --fsid <id> [--world N] [--dram bytes] [--hbm bytes] "
-                     "[--dir path] [--backend name] [--store host:port]\n");
+                     "usage: mkfs --fsid <id> --store host:port --poold host:port "
+                     "[--world N] [--dram bytes] [--hbm bytes] [--dir path] "
+                     "[--backend name]\n");
         return 2;
+    }
+    std::string store_host;
+    uint16_t store_port = 0;
+    if (!ParseStoreAddr(store_addr, &store_host, &store_port)) {
+        std::fprintf(stderr, "mkfs: invalid store address: %s\n", store_addr);
+        return 2;
+    }
+    std::string poold_host;
+    uint16_t poold_port = 0;
+    if (!ParseStoreAddr(poold_addr, &poold_host, &poold_port)) {
+        std::fprintf(stderr, "mkfs: invalid poold address: %s\n", poold_addr);
+        return 2;
+    }
+
+    jsfs::pool::PooldClient poold;
+    jsfs::Status s = poold.Connect(poold_host, poold_port);
+    if (s.IsError()) {
+        std::fprintf(stderr, "mkfs: poold connect failed: %s\n", s.message().c_str());
+        return 1;
+    }
+    s = poold.Create(fsid, static_cast<uint32_t>(world), dram, hbm);
+    if (s.IsError() && s.code() != jsfs::Code::Eexists) {
+        std::fprintf(stderr, "mkfs: pool create failed: %s\n", s.message().c_str());
+        return 1;
+    }
+    s = poold.Join(fsid, 0xFFFFFFFFu, 30000);
+    if (s.IsError()) {
+        std::fprintf(stderr, "mkfs: pool join failed: %s\n", s.message().c_str());
+        return 1;
     }
 
     auto backend = jsfs::pool::CreatePoolBackend(backend_name);
@@ -101,12 +135,13 @@ int main(int argc, char** argv)
     ::unlink(locator_path);
     jsfs::pool::PoolConfig config;
     config.fsid = fsid;
-    config.world_size = static_cast<uint32_t>(world);
-    config.rank_id = 0;
-    config.max_dram_size = dram;
-    config.max_hbm_size = hbm;
+    config.world_size = poold.world();
+    config.rank_id = poold.rank();
+    config.max_dram_size = poold.max_dram();
+    config.max_hbm_size = poold.max_hbm();
     config.data_dir = data_dir;
-    jsfs::Status s = backend->Join(config);
+    config.poold = &poold;
+    s = backend->Join(config);
     if (s.IsError()) {
         std::fprintf(stderr, "mkfs: join failed: %s\n", s.message().c_str());
         return 1;
@@ -192,24 +227,7 @@ int main(int argc, char** argv)
                 static_cast<unsigned long long>(root.Value()),
                 static_cast<unsigned long long>(loaded.root_gen));
 
-    char locator[256];
-    std::snprintf(locator, sizeof(locator), "%s/jsfs_loc_%016llx", data_dir,
-                  static_cast<unsigned long long>(fsid));
-    FILE* fp = std::fopen(locator, "w");
-    if (fp == nullptr) {
-        std::fprintf(stderr, "mkfs: locator write failed: %s\n", locator);
-        return 1;
-    }
-    std::fprintf(fp, "%llx\n", static_cast<unsigned long long>(loc.record_a.Value()));
-    std::fclose(fp);
-
-    if (store_addr != nullptr) {
-        std::string store_host;
-        uint16_t store_port = 0;
-        if (!ParseStoreAddr(store_addr, &store_host, &store_port)) {
-            std::fprintf(stderr, "mkfs: invalid store address: %s\n", store_addr);
-            return 2;
-        }
+    {
         jsfs::control::StoreClient store_client;
         jsfs::Status store_status = store_client.Connect(store_host, store_port);
         if (store_status.IsError()) {
@@ -220,9 +238,10 @@ int main(int argc, char** argv)
         char pool_key[48];
         std::snprintf(pool_key, sizeof(pool_key), "pool:%016llx",
                       static_cast<unsigned long long>(fsid));
-        char pool_value[320];
-        std::snprintf(pool_value, sizeof(pool_value), "%s|%llx", data_dir,
-                      static_cast<unsigned long long>(loc.record_a.Value()));
+        char pool_value[380];
+        std::snprintf(pool_value, sizeof(pool_value), "%s|%llx|%s|%s", data_dir,
+                      static_cast<unsigned long long>(loc.record_a.Value()), backend_name,
+                      poold_addr);
         store_status = store_client.Set(pool_key, pool_value);
         if (store_status.IsError()) {
             std::fprintf(stderr, "mkfs: store register failed: %s\n",
@@ -231,5 +250,9 @@ int main(int argc, char** argv)
         }
         store_client.Close();
     }
+
+    backend->Shutdown();
+    poold.Leave();
+    poold.Close();
     return 0;
 }

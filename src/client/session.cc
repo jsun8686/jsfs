@@ -4,9 +4,9 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
-#include "mf_pool_backend.h"
 #include "pool_registry.h"
 
 namespace jsfs::client {
@@ -14,6 +14,38 @@ namespace jsfs::client {
 namespace {
 
 constexpr uint64_t kArenaBytes = 64ull * 1024 * 1024;
+constexpr uint32_t kPoolLeaseTtlMs = 30000;
+
+bool ParseRecord(const std::string& record, std::string* data_dir, uint64_t* super_a,
+                 std::string* backend, std::string* poold_host, uint16_t* poold_port)
+{
+    size_t pos = 0;
+    std::vector<std::string> fields;
+    while (true) {
+        const size_t sep = record.find('|', pos);
+        if (sep == std::string::npos) {
+            fields.push_back(record.substr(pos));
+            break;
+        }
+        fields.push_back(record.substr(pos, sep - pos));
+        pos = sep + 1;
+    }
+    if (fields.size() < 4 || fields[0].empty() || fields[3].empty()) {
+        return false;
+    }
+    *data_dir = fields[0];
+    *super_a = std::strtoull(fields[1].c_str(), nullptr, 16);
+    *backend = fields[2];
+    const std::string& poold = fields[3];
+    const size_t colon = poold.find(':');
+    if (colon == std::string::npos || colon == 0) {
+        return false;
+    }
+    *poold_host = poold.substr(0, colon);
+    *poold_port = static_cast<uint16_t>(
+        std::strtoul(poold.substr(colon + 1).c_str(), nullptr, 10));
+    return *poold_port != 0 && *super_a != 0;
+}
 
 }  // namespace
 
@@ -21,11 +53,15 @@ Session::Session() = default;
 
 Session::~Session()
 {
-    if (control_store_ != nullptr) {
-        control_store_->Close();
-    }
     if (backend_ != nullptr) {
         backend_->Shutdown();
+    }
+    if (poold_ != nullptr) {
+        poold_->Leave();
+        poold_->Close();
+    }
+    if (control_store_ != nullptr) {
+        control_store_->Close();
     }
 }
 
@@ -49,26 +85,38 @@ Status Session::Create(const SessionConfig& config, std::unique_ptr<Session>* ou
 Status Session::Init(const SessionConfig& config)
 {
     config_ = config;
+    if (config_.store_host.empty() || config_.store_port == 0) {
+        return Status::Error(Code::Einval, "store_url required");
+    }
+
     Status s = BindControlStore();
     if (s.IsError()) {
         return s;
     }
-    backend_ = pool::CreatePoolBackend("mf");
-    if (backend_ == nullptr) {
-        return Status::Error(Code::Enodev, "pool backend unavailable");
+
+    poold_ = std::make_unique<pool::PooldClient>();
+    s = poold_->Connect(poold_host_, poold_port_);
+    if (s.IsError()) {
+        return s;
+    }
+    s = poold_->Join(config_.fsid, 0xFFFFFFFFu, kPoolLeaseTtlMs);
+    if (s.IsError()) {
+        return s;
     }
 
-    pool::PoolConfig hint;
-    hint.fsid = config_.fsid;
-    hint.data_dir = config_.data_dir;
-    pool::PoolConfig discovered;
-    s = pool::MfPoolBackend::Inspect(hint, &discovered);
-    if (s.IsError()) {
-        return Status::Error(Code::Enodev, "pool discover failed: " + s.message());
+    backend_ = pool::CreatePoolBackend(backend_name_);
+    if (backend_ == nullptr) {
+        return Status::Error(Code::Enodev, "pool backend unavailable: " + backend_name_);
     }
-    discovered.rank_id = config_.rank_id;
-    discovered.data_dir = config_.data_dir;
-    s = backend_->Join(discovered);
+    pool::PoolConfig pool_config;
+    pool_config.fsid = config_.fsid;
+    pool_config.world_size = poold_->world();
+    pool_config.rank_id = poold_->rank();
+    pool_config.max_dram_size = poold_->max_dram();
+    pool_config.max_hbm_size = poold_->max_hbm();
+    pool_config.data_dir = data_dir_;
+    pool_config.poold = poold_.get();
+    s = backend_->Join(pool_config);
     if (s.IsError()) {
         return s;
     }
@@ -95,9 +143,6 @@ Status Session::Init(const SessionConfig& config)
 
 Status Session::BindControlStore()
 {
-    if (config_.store_host.empty() || config_.store_port == 0) {
-        return Status::Ok();
-    }
     control_store_ = std::make_unique<control::StoreClient>();
     Status s = control_store_->Connect(config_.store_host, config_.store_port);
     if (s.IsError()) {
@@ -113,38 +158,19 @@ Status Session::BindControlStore()
         control_store_.reset();
         return Status::Error(Code::Enoent, "pool record missing in control store");
     }
-    const size_t sep = record.find('|');
-    const std::string data_dir = sep == std::string::npos ? record : record.substr(0, sep);
-    if (!data_dir.empty()) {
-        config_.data_dir = data_dir;
+    if (!ParseRecord(record, &data_dir_, &super_record_a_, &backend_name_, &poold_host_,
+                     &poold_port_)) {
+        control_store_->Close();
+        control_store_.reset();
+        return Status::Error(Code::Einval, "pool record malformed");
     }
     return Status::Ok();
 }
 
 Status Session::LoadRoot()
 {
-    char locator[256];
-    std::snprintf(locator, sizeof(locator), "%s/jsfs_loc_%016llx", config_.data_dir.c_str(),
-                  static_cast<unsigned long long>(config_.fsid));
-    FILE* fp = std::fopen(locator, "r");
-    if (fp == nullptr) {
-        return Status::Error(Code::Enoent, std::string("locator missing: ") + locator);
-    }
-    char line[64] = {};
-    const char* got = std::fgets(line, sizeof(line), fp);
-    std::fclose(fp);
-    if (got == nullptr) {
-        return Status::Error(Code::Eio, "locator empty");
-    }
-    char* end = nullptr;
-    const unsigned long long value = std::strtoull(line, &end, 16);
-    if (end == line) {
-        return Status::Error(Code::Eio, "locator malformed");
-    }
-
-    meta::SuperblockLocation loc;
-    loc.record_a = Gva::From(value);
-    loc.record_b = Gva::From(value + meta::kSuperRecordDelta);
+    const meta::SuperblockLocation loc{Gva::From(super_record_a_),
+                                       Gva::From(super_record_a_ + meta::kSuperRecordDelta)};
     meta::SuperblockData data;
     Status s = meta::SuperblockLoad(*store_, loc, &data);
     if (s.IsError()) {
@@ -191,7 +217,7 @@ Gva Session::root_gva() const
 
 const std::string& Session::data_dir() const
 {
-    return config_.data_dir;
+    return data_dir_;
 }
 
 StreamMgr* Session::streams()
@@ -202,6 +228,11 @@ StreamMgr* Session::streams()
 control::StoreClient* Session::control_store() const
 {
     return control_store_.get();
+}
+
+pool::PooldClient* Session::poold() const
+{
+    return poold_.get();
 }
 
 std::string Session::InvalKey(uint64_t ino_value) const

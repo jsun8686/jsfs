@@ -57,8 +57,6 @@ public:
     MfPoolBackend();
     ~MfPoolBackend() override;
 
-    static Status Inspect(const PoolConfig& hint, PoolConfig* out);
-
     Status Join(const PoolConfig& config) override;
     Status Allocate(uint64_t size_2m_aligned, Media media, GvaInfo* out) override;
     Status GvaToLocalPtr(Gva gva, LocalView* out) override;

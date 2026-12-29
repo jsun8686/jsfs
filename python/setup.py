@@ -13,6 +13,7 @@ INCLUDES = [
     os.path.join(ROOT, "..", "src", "pool", "include"),
     os.path.join(ROOT, "..", "src", "pool", "mf_adapter"),
     os.path.join(ROOT, "..", "src", "pool", "mf_adapter", "device"),
+    os.path.join(ROOT, "..", "src", "pool", "pool_service", "include"),
     os.path.join(ROOT, "..", "src", "control", "include"),
     os.path.join(ROOT, "..", "include"),
 ]
@@ -24,6 +25,7 @@ LIBS = [
     os.path.join(BUILD, "src", "pool", "libjsfs_pool.a"),
     os.path.join(BUILD, "src", "pool", "mf_adapter", "libjsfs_pool_mf.a"),
     os.path.join(BUILD, "src", "pool", "posix_shm_adapter", "libjsfs_pool_shm.a"),
+    os.path.join(BUILD, "src", "pool", "pool_service", "libjsfs_pool_service.a"),
     os.path.join(BUILD, "src", "common", "libjsfs_common.a"),
 ]
 

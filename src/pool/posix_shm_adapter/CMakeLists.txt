@@ -5,4 +5,4 @@ add_library(jsfs_pool_shm STATIC
 )
 
 target_include_directories(jsfs_pool_shm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(jsfs_pool_shm PUBLIC jsfs_pool_api)
+target_link_libraries(jsfs_pool_shm PUBLIC jsfs_pool_api jsfs_pool_service)

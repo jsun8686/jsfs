@@ -6,10 +6,12 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "daemon_core.h"
 #include "fuse_ops.h"
 #include "invalidator.h"
+#include "poold_client.h"
 #include "store_client.h"
 
 namespace {
@@ -41,42 +43,56 @@ bool ParseStoreAddr(const char* text, std::string* host, uint16_t* port)
     return true;
 }
 
+bool ParsePoolRecord(const std::string& record, std::string* data_dir, uint64_t* super_a,
+                     std::string* backend, std::string* poold_host, uint16_t* poold_port)
+{
+    size_t pos = 0;
+    std::vector<std::string> fields;
+    while (true) {
+        const size_t sep = record.find('|', pos);
+        if (sep == std::string::npos) {
+            fields.push_back(record.substr(pos));
+            break;
+        }
+        fields.push_back(record.substr(pos, sep - pos));
+        pos = sep + 1;
+    }
+    if (fields.size() < 4 || fields[0].empty() || fields[3].empty()) {
+        return false;
+    }
+    *data_dir = fields[0];
+    *super_a = std::strtoull(fields[1].c_str(), nullptr, 16);
+    *backend = fields[2];
+    const std::string& poold = fields[3];
+    const size_t colon = poold.find(':');
+    if (colon == std::string::npos || colon == 0) {
+        return false;
+    }
+    *poold_host = poold.substr(0, colon);
+    *poold_port = static_cast<uint16_t>(std::strtoul(poold.substr(colon + 1).c_str(), nullptr, 10));
+    return *poold_port != 0 && *super_a != 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
 {
     jsfs::daemon::DaemonConfig config;
     const char* mountpoint = nullptr;
-    std::string store_host;
-    uint16_t store_port = 0;
+    std::string store_addr;
     for (int i = 1; i + 1 < argc; ++i) {
         uint64_t value = 0;
         if (std::strcmp(argv[i], "--mount") == 0) {
             mountpoint = argv[i + 1];
         } else if (std::strcmp(argv[i], "--fsid") == 0 && ParseUint64(argv[i + 1], &value)) {
             config.fsid = value;
-        } else if (std::strcmp(argv[i], "--rank") == 0 && ParseUint64(argv[i + 1], &value)) {
-            config.rank_id = static_cast<uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--world") == 0 && ParseUint64(argv[i + 1], &value)) {
-            config.world_size = static_cast<uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--dram") == 0 && ParseUint64(argv[i + 1], &value)) {
-            config.max_dram_size = value;
-        } else if (std::strcmp(argv[i], "--hbm") == 0 && ParseUint64(argv[i + 1], &value)) {
-            config.max_hbm_size = value;
         } else if (std::strcmp(argv[i], "--ttl-ms") == 0 && ParseUint64(argv[i + 1], &value)) {
             config.ttl_ms = value;
         } else if (std::strcmp(argv[i], "--neg-ttl-ms") == 0 &&
                    ParseUint64(argv[i + 1], &value)) {
             config.negative_ttl_ms = value;
-        } else if (std::strcmp(argv[i], "--data-dir") == 0) {
-            config.data_dir = argv[i + 1];
-        } else if (std::strcmp(argv[i], "--backend") == 0) {
-            config.backend_name = argv[i + 1];
         } else if (std::strcmp(argv[i], "--store") == 0) {
-            if (!ParseStoreAddr(argv[i + 1], &store_host, &store_port)) {
-                std::fprintf(stderr, "jsfs_daemon: invalid store address: %s\n", argv[i + 1]);
-                return 2;
-            }
+            store_addr = argv[i + 1];
         }
     }
     for (int i = 1; i < argc; ++i) {
@@ -84,20 +100,24 @@ int main(int argc, char** argv)
             config.strict = true;
         }
     }
-    if (mountpoint == nullptr || config.fsid == 0) {
+    if (mountpoint == nullptr || config.fsid == 0 || store_addr.empty()) {
         std::fprintf(stderr,
-                     "usage: jsfs_daemon --mount <dir> --fsid <id> [--rank N] [--world N] "
-                     "[--dram bytes] [--ttl-ms N] [--neg-ttl-ms N] [--strict] "
-                     "[--data-dir path] [--backend name] [--store host:port]\n");
+                     "usage: jsfs_daemon --mount <dir> --fsid <id> --store host:port "
+                     "[--ttl-ms N] [--neg-ttl-ms N] [--strict]\n");
+        return 2;
+    }
+    std::string store_host;
+    uint16_t store_port = 0;
+    if (!ParseStoreAddr(store_addr.c_str(), &store_host, &store_port)) {
+        std::fprintf(stderr, "jsfs_daemon: invalid store address: %s\n", store_addr.c_str());
         return 2;
     }
 
-    if (store_port != 0) {
+    {
         jsfs::control::StoreClient probe;
         jsfs::Status boot = probe.Connect(store_host, store_port);
         if (boot.IsError()) {
-            std::fprintf(stderr, "jsfs_daemon: store connect failed: %s\n",
-                         boot.message().c_str());
+            std::fprintf(stderr, "jsfs_daemon: store connect failed: %s\n", boot.message().c_str());
             return 1;
         }
         char pool_key[48];
@@ -106,22 +126,37 @@ int main(int argc, char** argv)
         std::string record;
         boot = probe.Get(pool_key, &record);
         if (boot.IsError()) {
-            std::fprintf(stderr, "jsfs_daemon: pool record missing: %s\n",
-                         boot.message().c_str());
+            std::fprintf(stderr, "jsfs_daemon: pool record missing: %s\n", boot.message().c_str());
             return 1;
         }
         probe.Close();
-        const size_t sep = record.find('|');
-        if (sep == std::string::npos) {
+        std::string poold_host;
+        uint16_t poold_port = 0;
+        if (!ParsePoolRecord(record, &config.data_dir, &config.super_record_a,
+                             &config.backend_name, &poold_host, &poold_port)) {
             std::fprintf(stderr, "jsfs_daemon: pool record malformed\n");
             return 1;
         }
-        config.data_dir = record.substr(0, sep);
-        config.super_record_a = std::strtoull(record.substr(sep + 1).c_str(), nullptr, 16);
-        if (config.super_record_a == 0) {
-            std::fprintf(stderr, "jsfs_daemon: pool record super invalid\n");
+
+        jsfs::pool::PooldClient* poold = new jsfs::pool::PooldClient();
+        jsfs::Status join = poold->Connect(poold_host, poold_port);
+        if (join.IsError()) {
+            delete poold;
+            std::fprintf(stderr, "jsfs_daemon: poold connect failed: %s\n",
+                         join.message().c_str());
             return 1;
         }
+        join = poold->Join(config.fsid, 0xFFFFFFFFu, 30000);
+        if (join.IsError()) {
+            delete poold;
+            std::fprintf(stderr, "jsfs_daemon: poold join failed: %s\n", join.message().c_str());
+            return 1;
+        }
+        config.world_size = poold->world();
+        config.rank_id = poold->rank();
+        config.max_dram_size = poold->max_dram();
+        config.max_hbm_size = poold->max_hbm();
+        config.poold = poold;
     }
 
     std::unique_ptr<jsfs::daemon::DaemonCore> core;
@@ -153,27 +188,25 @@ int main(int argc, char** argv)
         fuse_session_destroy(session);
         return 1;
     }
-    std::fprintf(stderr, "jsfs_daemon: mounted fsid=%llu root=0x%llx at %s\n",
-                 static_cast<unsigned long long>(config.fsid),
+    std::fprintf(stderr, "jsfs_daemon: mounted fsid=%llu rank=%u backend=%s root=0x%llx at %s\n",
+                 static_cast<unsigned long long>(config.fsid), config.rank_id,
+                 config.backend_name.c_str(),
                  static_cast<unsigned long long>(core->RootIno()), mountpoint);
 
     jsfs::daemon::Invalidator invalidator;
-    if (store_port != 0) {
-        s = invalidator.Start(session, config.fsid, store_host, store_port);
-        if (s.IsError()) {
-            std::fprintf(stderr, "jsfs_daemon: invalidator start failed: %s\n",
-                         s.message().c_str());
-            fuse_session_unmount(session);
-            fuse_remove_signal_handlers(session);
-            fuse_session_destroy(session);
-            return 1;
-        }
-        core->set_data_notifier(
-            [&invalidator](uint64_t ino_value) { invalidator.EnqueueInval(ino_value); });
-        core->set_control_store(invalidator.store());
-        std::fprintf(stderr, "jsfs_daemon: invalidator enabled store=%s:%u\n",
-                     store_host.c_str(), static_cast<unsigned>(store_port));
+    s = invalidator.Start(session, config.fsid, store_host, store_port);
+    if (s.IsError()) {
+        std::fprintf(stderr, "jsfs_daemon: invalidator start failed: %s\n", s.message().c_str());
+        fuse_session_unmount(session);
+        fuse_remove_signal_handlers(session);
+        fuse_session_destroy(session);
+        return 1;
     }
+    core->set_data_notifier(
+        [&invalidator](uint64_t ino_value) { invalidator.EnqueueInval(ino_value); });
+    core->set_control_store(invalidator.store());
+    std::fprintf(stderr, "jsfs_daemon: invalidator enabled store=%s:%u\n", store_host.c_str(),
+                 static_cast<unsigned>(store_port));
 
     const int loop_result = fuse_session_loop_mt(session, 0);
 
@@ -182,5 +215,10 @@ int main(int argc, char** argv)
     fuse_session_unmount(session);
     fuse_remove_signal_handlers(session);
     fuse_session_destroy(session);
+    if (config.poold != nullptr) {
+        config.poold->Leave();
+        config.poold->Close();
+        delete config.poold;
+    }
     return loop_result < 0 ? 1 : 0;
 }

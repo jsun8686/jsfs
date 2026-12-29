@@ -11,6 +11,7 @@
 #include "gva.h"
 #include "meta_access.h"
 #include "pool_backend.h"
+#include "poold_client.h"
 #include "status.h"
 #include "store_client.h"
 #include "stream_mgr.h"
@@ -20,11 +21,9 @@ namespace jsfs::client {
 
 struct SessionConfig {
     uint64_t fsid = 0;
-    uint32_t rank_id = 1;
     uint32_t flags = 0;
     uint64_t prefetch_bytes = 0;
     void* stream = nullptr;
-    std::string data_dir = "/dev/shm";
     std::string store_host;
     uint16_t store_port = 0;
 };
@@ -46,10 +45,10 @@ public:
     uint64_t fsid() const;
     Gva root_gva() const;
     const std::string& data_dir() const;
-
     StreamMgr* streams();
 
     control::StoreClient* control_store() const;
+    pool::PooldClient* poold() const;
     std::string InvalKey(uint64_t ino_value) const;
 
     Status AllocDeviceBuffer(uint64_t size, uint64_t* dva);
@@ -60,10 +59,16 @@ public:
 
 private:
     Status EnsureArena();
-    Status LoadRoot();
     Status BindControlStore();
+    Status LoadRoot();
 
     SessionConfig config_;
+    std::string backend_name_;
+    std::string data_dir_;
+    uint64_t super_record_a_ = 0;
+    std::string poold_host_;
+    uint16_t poold_port_ = 0;
+    std::unique_ptr<pool::PooldClient> poold_;
     std::unique_ptr<pool::IPoolBackend> backend_;
     std::unique_ptr<meta::MetaAllocator> allocator_;
     std::unique_ptr<meta::MetaStore> store_;

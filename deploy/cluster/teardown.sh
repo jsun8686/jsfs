@@ -49,6 +49,19 @@ else
     echo "teardown: store not running"
 fi
 
+POOLD_PID=$(pgrep -f "jsfs_poold" | head -1 || true)
+if [ -n "${POOLD_PID}" ]; then
+    kill "${POOLD_PID}" 2>/dev/null || true
+    i=0
+    while [ $i -lt 100 ] && kill -0 "${POOLD_PID}" 2>/dev/null; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    echo "teardown: poold stopped"
+else
+    echo "teardown: poold not running"
+fi
+
 if [ "${PURGE}" -eq 1 ]; then
     rm -f "${DATA_DIR}"/jsfs_pool_* "${DATA_DIR}"/jsfs_loc_* "${DATA_DIR}"/jsfs_shm_* 2>/dev/null || true
     echo "teardown: pool files purged"

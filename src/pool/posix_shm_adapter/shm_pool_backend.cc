@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "poold_client.h"
+
 namespace jsfs::pool {
 
 namespace {
@@ -37,12 +39,16 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) noexcept
     return (value + alignment - 1) / alignment * alignment;
 }
 
-std::atomic<uint64_t>* BumpAt(void* map, uint64_t file_offset) noexcept
-{
-    return reinterpret_cast<std::atomic<uint64_t>*>(static_cast<char*>(map) + file_offset);
-}
-
 }  // namespace
+
+ShmPoolBackend::ShmPoolBackend() = default;
+
+ShmPoolBackend::~ShmPoolBackend()
+{
+    if (joined_) {
+        Shutdown();
+    }
+}
 
 Status ShmPoolBackend::Join(const PoolConfig& config)
 {
@@ -64,6 +70,7 @@ Status ShmPoolBackend::Join(const PoolConfig& config)
     fsid_ = config.fsid;
     max_dram_ = config.max_dram_size;
     max_hbm_ = config.max_hbm_size;
+    poold_ = config.poold;
 
     char name[80];
     std::snprintf(name, sizeof(name), "jsfs_shm_%016llx", static_cast<unsigned long long>(fsid_));
@@ -104,10 +111,6 @@ Status ShmPoolBackend::Join(const PoolConfig& config)
         header->max_dram_size = max_dram_;
         header->max_hbm_size = max_hbm_;
         header->sequence = 1;
-        for (uint32_t i = 0; i < world_; ++i) {
-            BumpAt(map_, kHeaderSize + i * 8ull)->store(0, std::memory_order_relaxed);
-            BumpAt(map_, kHeaderSize + world_ * 8ull + i * 8ull)->store(0, std::memory_order_relaxed);
-        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
     } else if (header->fsid != fsid_ || header->world_size != world_ ||
                header->max_dram_size != max_dram_ || header->max_hbm_size != max_hbm_) {
@@ -131,29 +134,10 @@ Status ShmPoolBackend::Allocate(uint64_t size, Media media, GvaInfo* out)
     if (out == nullptr || size == 0 || size % k2M != 0) {
         return Status::Error(Code::Einval, "size must be non-zero 2M aligned");
     }
-    const bool device = media == Media::DEVICE;
-    const uint64_t slot = device ? max_hbm_ : max_dram_;
-    if (slot == 0) {
-        return Status::Error(Code::Enodev, "media window disabled");
+    if (poold_ == nullptr) {
+        return Status::Error(Code::Enodev, "poold required for allocation");
     }
-    if (size > slot) {
-        return Status::Error(Code::Enospc, "size exceeds slot capacity");
-    }
-
-    const uint64_t bump_offset = device ? kHeaderSize + (world_ + rank_) * 8ull
-                                        : kHeaderSize + rank_ * 8ull;
-    auto* bump = BumpAt(map_, bump_offset);
-    const uint64_t offset = bump->fetch_add(size, std::memory_order_relaxed);
-    if (offset + size > slot) {
-        bump->fetch_sub(size, std::memory_order_relaxed);
-        return Status::Error(Code::Enospc, "slot exhausted");
-    }
-
-    const uint64_t base = device ? kDeviceGvaBase : kHostGvaBase;
-    out->gva = Gva::From(base + static_cast<uint64_t>(rank_) * slot + offset);
-    out->owner_rank = rank_;
-    out->size = size;
-    return Status::Ok();
+    return poold_->Alloc(media, size, out);
 }
 
 Status ShmPoolBackend::Decode(Gva gva, Endpoint* out) const

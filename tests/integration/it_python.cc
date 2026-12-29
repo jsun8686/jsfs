@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "pool_server.h"
 #include "store_service.h"
 
 #ifndef JSFS_MKFS_PATH
@@ -72,8 +73,6 @@ bool SpawnDaemon(uint64_t fsid, const std::string& store_addr, const std::string
         argv.push_back(const_cast<char*>(mountpoint.c_str()));
         argv.push_back(const_cast<char*>("--fsid"));
         argv.push_back(const_cast<char*>(FsidArg(fsid).c_str()));
-        argv.push_back(const_cast<char*>("--hbm"));
-        argv.push_back(const_cast<char*>("268435456"));
         argv.push_back(const_cast<char*>("--store"));
         argv.push_back(const_cast<char*>(store_addr.c_str()));
         argv.push_back(nullptr);
@@ -138,6 +137,11 @@ JSFS_TEST(python_example_end_to_end)
     char store_addr[32];
     std::snprintf(store_addr, sizeof(store_addr), "127.0.0.1:%u",
                   static_cast<unsigned>(store.port()));
+    jsfs::pool::PoolServer poold;
+    JSFS_CHECK(poold.Start("127.0.0.1", 0).IsOk());
+    char poold_addr[32];
+    std::snprintf(poold_addr, sizeof(poold_addr), "127.0.0.1:%u",
+                  static_cast<unsigned>(poold.port()));
 
     const uint64_t fsid = (static_cast<uint64_t>(::getpid()) << 32) ^
                           static_cast<uint64_t>(::time(nullptr));
@@ -148,7 +152,8 @@ JSFS_TEST(python_example_end_to_end)
 
     JSFS_CHECK_EQ(RunCommand(JSFS_MKFS_PATH,
                              {"--fsid", FsidArg(fsid), "--world", "4", "--dram", "536870912",
-                              "--hbm", "268435456", "--store", store_addr}),
+                              "--hbm", "268435456", "--store", store_addr,
+                              "--poold", poold_addr}),
                   0);
 
     pid_t daemon_pid = -1;
@@ -166,30 +171,33 @@ JSFS_TEST(python_example_end_to_end)
     std::snprintf(fsid_env, sizeof(fsid_env), "0x%llx",
                   static_cast<unsigned long long>(fsid));
     ::setenv("JSFS_IT_FSID", fsid_env, 1);
-    ::setenv("JSFS_RANK", "1", 1);
     ::setenv("JSFS_IT_STORE", store_addr, 1);
 
     std::string command = std::string("PYTHONPATH=") + JSFS_PYTHON_DIR + " " +
                            JSFS_PYTHON_BIN + " " + JSFS_PYTHON_EXAMPLE;
     JSFS_CHECK_EQ(std::system(command.c_str()), 0);
 
-    ::unsetenv("JSFS_RANK");
     ::unsetenv("JSFS_IT_FSID");
     ::unsetenv("JSFS_IT_STORE");
 
     StopDaemon(daemon_pid);
+    poold.Stop();
     store.Stop();
     ::unlink(train_path.c_str());
     ::rmdir(m0.c_str());
 
+    char pool[128];
+    std::snprintf(pool, sizeof(pool), "/dev/shm/jsfs_shm_%016llx",
+                  static_cast<unsigned long long>(fsid));
+    ::unlink(pool);
     char locator[128];
     std::snprintf(locator, sizeof(locator), "/dev/shm/jsfs_loc_%016llx",
                   static_cast<unsigned long long>(fsid));
     ::unlink(locator);
-    char pool[128];
-    std::snprintf(pool, sizeof(pool), "/dev/shm/jsfs_pool_%016llx",
+    char mf[128];
+    std::snprintf(mf, sizeof(mf), "/dev/shm/jsfs_pool_%016llx",
                   static_cast<unsigned long long>(fsid));
-    ::unlink(pool);
+    ::unlink(mf);
 }
 
 JSFS_TEST_MAIN()

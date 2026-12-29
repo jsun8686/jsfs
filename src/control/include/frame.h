@@ -24,6 +24,12 @@ constexpr uint16_t kOpWatch = 0x0008;
 constexpr uint16_t kOpUnwatch = 0x0009;
 constexpr uint16_t kOpEvent = 0x000A;
 constexpr uint16_t kOpScan = 0x000B;
+constexpr uint16_t kOpPoolCreate = 0x0201;
+constexpr uint16_t kOpPoolJoin = 0x0202;
+constexpr uint16_t kOpPoolRenew = 0x0203;
+constexpr uint16_t kOpPoolLeave = 0x0204;
+constexpr uint16_t kOpPoolAlloc = 0x0205;
+constexpr uint16_t kOpPoolInfo = 0x0206;
 
 constexpr uint32_t kProtoOk = 0;
 constexpr uint32_t kProtoMismatch = 1;
@@ -53,6 +59,15 @@ struct Writer {
         for (int i = 0; i < 8; ++i) {
             buf.push_back(static_cast<uint8_t>((value >> (8 * i)) & 0xFF));
         }
+    }
+
+    void Prepend(uint32_t value)
+    {
+        const uint8_t bytes[4] = {static_cast<uint8_t>(value & 0xFF),
+                                  static_cast<uint8_t>((value >> 8) & 0xFF),
+                                  static_cast<uint8_t>((value >> 16) & 0xFF),
+                                  static_cast<uint8_t>((value >> 24) & 0xFF)};
+        buf.insert(buf.begin(), bytes, bytes + 4);
     }
 
     void Str(const std::string& value)
