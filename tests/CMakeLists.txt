@@ -28,6 +28,26 @@ target_include_directories(test_cabi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support
 target_link_libraries(test_cabi PRIVATE jsfs_client jsfs_meta jsfs_pool)
 add_test(NAME jsfs.cabi COMMAND test_cabi)
 
+add_executable(test_control_store unit/test_control_store.cc)
+target_include_directories(test_control_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(test_control_store PRIVATE jsfs_control)
+add_test(NAME jsfs.control_store COMMAND test_control_store)
+
+add_executable(test_control_cluster unit/test_control_cluster.cc)
+target_include_directories(test_control_cluster PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(test_control_cluster PRIVATE jsfs_control)
+add_test(NAME jsfs.control_cluster COMMAND test_control_cluster)
+
+add_executable(test_control_lock unit/test_control_lock.cc)
+target_include_directories(test_control_lock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(test_control_lock PRIVATE jsfs_control)
+add_test(NAME jsfs.control_lock COMMAND test_control_lock)
+
+add_executable(test_control_mesh unit/test_control_mesh.cc)
+target_include_directories(test_control_mesh PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(test_control_mesh PRIVATE jsfs_control)
+add_test(NAME jsfs.control_mesh COMMAND test_control_mesh)
+
 if(TARGET jsfs_daemon)
   add_executable(it_fuse_posix integration/it_fuse_posix.cc)
   target_include_directories(it_fuse_posix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
@@ -47,6 +67,16 @@ if(TARGET jsfs_daemon)
   )
   add_test(NAME jsfs.it_sdk_fuse_interop COMMAND it_sdk_fuse_interop)
   set_tests_properties(jsfs.it_sdk_fuse_interop PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(it_control_interop integration/it_control_interop.cc)
+  target_include_directories(it_control_interop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+  target_link_libraries(it_control_interop PRIVATE jsfs_client jsfs_control)
+  target_compile_definitions(it_control_interop PRIVATE
+    JSFS_DAEMON_PATH="$<TARGET_FILE:jsfs_daemon>"
+    JSFS_MKFS_PATH="$<TARGET_FILE:jsfs_mkfs>"
+  )
+  add_test(NAME jsfs.it_control_interop COMMAND it_control_interop)
+  set_tests_properties(jsfs.it_control_interop PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 add_test(NAME jsfs.mkfs

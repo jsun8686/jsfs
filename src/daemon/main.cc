@@ -1,11 +1,15 @@
 #include <fuse_lowlevel.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <string>
 
 #include "daemon_core.h"
 #include "fuse_ops.h"
+#include "invalidator.h"
 
 namespace {
 
@@ -20,12 +24,31 @@ bool ParseUint64(const char* text, uint64_t* out)
     return true;
 }
 
+bool ParseStoreAddr(const char* text, std::string* host, uint16_t* port)
+{
+    const char* colon = std::strchr(text, ':');
+    if (colon == nullptr || colon == text) {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(colon + 1, &end, 10);
+    if (end == nullptr || *end != '\0' || value == 0 || value > 0xFFFF) {
+        return false;
+    }
+    host->assign(text, static_cast<size_t>(colon - text));
+    *port = static_cast<uint16_t>(value);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
 {
     jsfs::daemon::DaemonConfig config;
     const char* mountpoint = nullptr;
+    std::string store_host;
+    uint16_t store_port = 0;
+    int32_t mesh_port = -1;
     for (int i = 1; i + 1 < argc; ++i) {
         uint64_t value = 0;
         if (std::strcmp(argv[i], "--mount") == 0) {
@@ -49,6 +72,14 @@ int main(int argc, char** argv)
             config.data_dir = argv[i + 1];
         } else if (std::strcmp(argv[i], "--backend") == 0) {
             config.backend_name = argv[i + 1];
+        } else if (std::strcmp(argv[i], "--store") == 0) {
+            if (!ParseStoreAddr(argv[i + 1], &store_host, &store_port)) {
+                std::fprintf(stderr, "jsfs_daemon: invalid store address: %s\n", argv[i + 1]);
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--mesh-port") == 0 &&
+                   ParseUint64(argv[i + 1], &value)) {
+            mesh_port = static_cast<int32_t>(value);
         }
     }
     for (int i = 1; i < argc; ++i) {
@@ -60,7 +91,8 @@ int main(int argc, char** argv)
         std::fprintf(stderr,
                      "usage: jsfs_daemon --mount <dir> --fsid <id> [--rank N] [--world N] "
                      "[--dram bytes] [--ttl-ms N] [--neg-ttl-ms N] [--strict] "
-                     "[--data-dir path] [--backend name]\n");
+                     "[--data-dir path] [--backend name] [--store host:port] "
+                     "[--mesh-port N]\n");
         return 2;
     }
 
@@ -97,8 +129,27 @@ int main(int argc, char** argv)
                  static_cast<unsigned long long>(config.fsid),
                  static_cast<unsigned long long>(core->RootIno()), mountpoint);
 
+    jsfs::daemon::Invalidator invalidator;
+    if (store_port != 0) {
+        s = invalidator.Start(session, config.fsid, store_host, store_port, mesh_port);
+        if (s.IsError()) {
+            std::fprintf(stderr, "jsfs_daemon: invalidator start failed: %s\n",
+                         s.message().c_str());
+            fuse_session_unmount(session);
+            fuse_remove_signal_handlers(session);
+            fuse_session_destroy(session);
+            return 1;
+        }
+        core->set_data_notifier(
+            [&invalidator](uint64_t ino_value) { invalidator.Publish(ino_value); });
+        std::fprintf(stderr, "jsfs_daemon: invalidator enabled store=%s:%u\n",
+                     store_host.c_str(), static_cast<unsigned>(store_port));
+    }
+
     const int loop_result = fuse_session_loop_mt(session, 0);
 
+    core->set_data_notifier(nullptr);
+    invalidator.Stop();
     fuse_session_unmount(session);
     fuse_remove_signal_handlers(session);
     fuse_session_destroy(session);

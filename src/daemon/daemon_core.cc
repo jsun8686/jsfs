@@ -35,6 +35,18 @@ Status DaemonCore::Create(const DaemonConfig& config, std::unique_ptr<DaemonCore
 
 DaemonCore::~DaemonCore() = default;
 
+void DaemonCore::set_data_notifier(std::function<void(uint64_t)> notifier)
+{
+    data_notifier_ = std::move(notifier);
+}
+
+void DaemonCore::NotifyDataChanged(uint64_t ino_value)
+{
+    if (data_notifier_ != nullptr) {
+        data_notifier_(ino_value);
+    }
+}
+
 Status DaemonCore::Init(const DaemonConfig& config)
 {
     config_ = config;

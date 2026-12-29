@@ -23,6 +23,7 @@ add_subdirectory(src/common)
 add_subdirectory(src/pool)
 add_subdirectory(src/meta)
 add_subdirectory(src/client)
+add_subdirectory(src/control)
 add_subdirectory(src/daemon)
 add_subdirectory(tools)
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -54,6 +55,10 @@ public:
     uint64_t DataQuarantineMs() const;
     double TimeoutSec() const;
     double NegativeTimeoutSec() const;
+
+    void set_data_notifier(std::function<void(uint64_t)> notifier);
+    void NotifyDataChanged(uint64_t ino_value);
+
 private:
     DaemonCore() = default;
     Status Init(const DaemonConfig& config);
@@ -68,6 +73,7 @@ private:
     std::unique_ptr<DataHost> data_;
     meta::SuperblockData super_;
     Gva root_;
+    std::function<void(uint64_t)> data_notifier_;
 };
 
 Status LocatorPath(const DaemonConfig& config, std::string* out);

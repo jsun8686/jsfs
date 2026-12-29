@@ -236,6 +236,10 @@ Status File::Commit()
     if (s.IsError()) {
         return s;
     }
+    control::StoreClient* store = session_->control_store();
+    if (store != nullptr) {
+        (void)store->Set(session_->InvalKey(ino_.Value()), std::to_string(plan_.layout_epoch));
+    }
     return Status::Ok();
 }
 

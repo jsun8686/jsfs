@@ -830,7 +830,7 @@ void JsRead(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_
 }
 
 void JsWrite(fuse_req_t req, fuse_ino_t ino, const char* buf, size_t size, off_t off,
-             struct fuse_file_info* fi)
+            struct fuse_file_info* fi)
 {
     (void)fi;
     auto* core = static_cast<DaemonCore*>(fuse_req_userdata(req));
@@ -841,6 +841,7 @@ void JsWrite(fuse_req_t req, fuse_ino_t ino, const char* buf, size_t size, off_t
         ReplyErr(req, s);
         return;
     }
+    core->NotifyDataChanged(gva.Value());
     fuse_reply_write(req, static_cast<size_t>(written));
 }
 

@@ -7,6 +7,7 @@
 #include "layout.h"
 #include "meta_access.h"
 #include "pool_registry.h"
+#include "store_client.h"
 #include "superblock.h"
 
 namespace {
@@ -22,6 +23,22 @@ bool ParseUint64(const char* text, uint64_t* out)
     return true;
 }
 
+bool ParseStoreAddr(const char* text, std::string* host, uint16_t* port)
+{
+    const char* colon = std::strchr(text, ':');
+    if (colon == nullptr || colon == text) {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(colon + 1, &end, 10);
+    if (end == nullptr || *end != '\0' || value == 0 || value > 0xFFFF) {
+        return false;
+    }
+    host->assign(text, static_cast<size_t>(colon - text));
+    *port = static_cast<uint16_t>(value);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -32,6 +49,7 @@ int main(int argc, char** argv)
     uint64_t hbm = 0;
     const char* data_dir = "/dev/shm";
     const char* backend_name = "mf";
+    const char* store_addr = nullptr;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--fsid") == 0) {
             if (!ParseUint64(argv[i + 1], &fsid)) {
@@ -53,12 +71,14 @@ int main(int argc, char** argv)
             data_dir = argv[i + 1];
         } else if (std::strcmp(argv[i], "--backend") == 0) {
             backend_name = argv[i + 1];
+        } else if (std::strcmp(argv[i], "--store") == 0) {
+            store_addr = argv[i + 1];
         }
     }
     if (fsid == 0) {
         std::fprintf(stderr,
                      "usage: mkfs --fsid <id> [--world N] [--dram bytes] [--hbm bytes] "
-                     "[--dir path] [--backend name]\n");
+                     "[--dir path] [--backend name] [--store host:port]\n");
         return 2;
     }
 
@@ -182,5 +202,31 @@ int main(int argc, char** argv)
     }
     std::fprintf(fp, "%llx\n", static_cast<unsigned long long>(loc.record_a.Value()));
     std::fclose(fp);
+
+    if (store_addr != nullptr) {
+        std::string store_host;
+        uint16_t store_port = 0;
+        if (!ParseStoreAddr(store_addr, &store_host, &store_port)) {
+            std::fprintf(stderr, "mkfs: invalid store address: %s\n", store_addr);
+            return 2;
+        }
+        jsfs::control::StoreClient store_client;
+        jsfs::Status store_status = store_client.Connect(store_host, store_port);
+        if (store_status.IsError()) {
+            std::fprintf(stderr, "mkfs: store connect failed: %s\n",
+                         store_status.message().c_str());
+            return 1;
+        }
+        char pool_key[48];
+        std::snprintf(pool_key, sizeof(pool_key), "pool:%016llx",
+                      static_cast<unsigned long long>(fsid));
+        store_status = store_client.Set(pool_key, data_dir);
+        if (store_status.IsError()) {
+            std::fprintf(stderr, "mkfs: store register failed: %s\n",
+                         store_status.message().c_str());
+            return 1;
+        }
+        store_client.Close();
+    }
     return 0;
 }

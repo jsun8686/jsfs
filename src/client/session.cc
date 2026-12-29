@@ -21,6 +21,9 @@ Session::Session() = default;
 
 Session::~Session()
 {
+    if (control_store_ != nullptr) {
+        control_store_->Close();
+    }
     if (backend_ != nullptr) {
         backend_->Shutdown();
     }
@@ -46,6 +49,10 @@ Status Session::Create(const SessionConfig& config, std::unique_ptr<Session>* ou
 Status Session::Init(const SessionConfig& config)
 {
     config_ = config;
+    Status s = BindControlStore();
+    if (s.IsError()) {
+        return s;
+    }
     backend_ = pool::CreatePoolBackend("mf");
     if (backend_ == nullptr) {
         return Status::Error(Code::Enodev, "pool backend unavailable");
@@ -55,7 +62,7 @@ Status Session::Init(const SessionConfig& config)
     hint.fsid = config_.fsid;
     hint.data_dir = config_.data_dir;
     pool::PoolConfig discovered;
-    Status s = pool::MfPoolBackend::Inspect(hint, &discovered);
+    s = pool::MfPoolBackend::Inspect(hint, &discovered);
     if (s.IsError()) {
         return Status::Error(Code::Enodev, "pool discover failed: " + s.message());
     }
@@ -82,6 +89,32 @@ Status Session::Init(const SessionConfig& config)
     s = LoadRoot();
     if (s.IsError()) {
         return s;
+    }
+    return Status::Ok();
+}
+
+Status Session::BindControlStore()
+{
+    if (config_.store_host.empty() || config_.store_port == 0) {
+        return Status::Ok();
+    }
+    control_store_ = std::make_unique<control::StoreClient>();
+    Status s = control_store_->Connect(config_.store_host, config_.store_port);
+    if (s.IsError()) {
+        control_store_.reset();
+        return s;
+    }
+    char key[48];
+    std::snprintf(key, sizeof(key), "pool:%016llx",
+                  static_cast<unsigned long long>(config_.fsid));
+    std::string data_dir;
+    if (control_store_->Get(key, &data_dir).IsError()) {
+        control_store_->Close();
+        control_store_.reset();
+        return Status::Error(Code::Enoent, "pool record missing in control store");
+    }
+    if (!data_dir.empty()) {
+        config_.data_dir = data_dir;
     }
     return Status::Ok();
 }
@@ -162,6 +195,20 @@ const std::string& Session::data_dir() const
 StreamMgr* Session::streams()
 {
     return &streams_;
+}
+
+control::StoreClient* Session::control_store() const
+{
+    return control_store_.get();
+}
+
+std::string Session::InvalKey(uint64_t ino_value) const
+{
+    char key[64];
+    std::snprintf(key, sizeof(key), "inval:%016llx:%llu",
+                  static_cast<unsigned long long>(config_.fsid),
+                  static_cast<unsigned long long>(ino_value));
+    return key;
 }
 
 Status Session::EnsureArena()

@@ -1,9 +1,11 @@
 #include "fs_client.h"
 #include "cabi_internal.h"
 #include "jsfs.h"
+#include "lock.h"
 #include "npu_io.h"
 #include "session.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -22,10 +24,37 @@ int32_t MapStatus(const jsfs::Status& s)
     return static_cast<int32_t>(s.code());
 }
 
+bool ParseStoreUrl(const char* url, std::string* host, uint16_t* port)
+{
+    if (url == nullptr || url[0] == '\0') {
+        return false;
+    }
+    const char* colon = std::strchr(url, ':');
+    if (colon == nullptr) {
+        return false;
+    }
+    const size_t host_len = static_cast<size_t>(colon - url);
+    if (host_len == 0 || host_len > 64) {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(colon + 1, &end, 10);
+    if (end == nullptr || *end != '\0' || value == 0 || value > 0xFFFF) {
+        return false;
+    }
+    host->assign(url, host_len);
+    *port = static_cast<uint16_t>(value);
+    return true;
+}
+
 }  // namespace
 
 struct jsfs_file {
     std::unique_ptr<jsfs::client::File> impl;
+};
+
+struct jsfs_lock {
+    std::unique_ptr<jsfs::control::LockHandle> impl;
 };
 
 extern "C" int32_t jsfs_init(const jsfs_config_t* cfg)
@@ -53,6 +82,11 @@ extern "C" int32_t jsfs_init(const jsfs_config_t* cfg)
     const char* rank = std::getenv("JSFS_RANK");
     if (rank != nullptr && rank[0] != '\0') {
         config.rank_id = static_cast<uint32_t>(std::strtoul(rank, nullptr, 0));
+    }
+    if (cfg->store_url[0] != '\0') {
+        if (!ParseStoreUrl(cfg->store_url, &config.store_host, &config.store_port)) {
+            return JSFS_EINVAL;
+        }
     }
 
     std::unique_ptr<jsfs::client::Session> session;
@@ -149,17 +183,54 @@ extern "C" int32_t jsfs_refresh(jsfs_file_t* file, uint64_t expected_layout)
 extern "C" int32_t jsfs_lock(jsfs_file_t* file, uint32_t mode, uint32_t ttl_ms,
                              jsfs_lock_t** out)
 {
-    (void)file;
-    (void)mode;
-    (void)ttl_ms;
-    (void)out;
-    return JSFS_ENOSYS;
+    if (file == nullptr || out == nullptr) {
+        return JSFS_EINVAL;
+    }
+    if (mode != JSFS_LOCK_EX) {
+        return JSFS_EINVAL;
+    }
+    std::lock_guard<std::mutex> guard(g_mutex);
+    if (g_session == nullptr) {
+        return JSFS_EINVAL;
+    }
+    jsfs::control::StoreClient* store = g_session->control_store();
+    if (store == nullptr) {
+        return JSFS_ENODEV;
+    }
+    if (ttl_ms == 0) {
+        ttl_ms = 10000;
+    }
+    jsfs::control::LockService locks(store);
+    std::unique_ptr<jsfs::control::LockHandle> handle;
+    const jsfs::Status s = locks.Acquire(g_session->fsid(), file->impl->ino().Value(),
+                                         jsfs::control::LockMode::Excl, ttl_ms, &handle);
+    if (s.IsError()) {
+        return MapStatus(s);
+    }
+    auto* wrapper = new struct jsfs_lock();
+    wrapper->impl = std::move(handle);
+    *out = wrapper;
+    return JSFS_OK;
 }
 
 extern "C" int32_t jsfs_unlock(jsfs_lock_t* lock)
 {
-    (void)lock;
-    return JSFS_ENOSYS;
+    if (lock == nullptr) {
+        return JSFS_EINVAL;
+    }
+    jsfs::client::Session* session = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        session = g_session;
+    }
+    if (session == nullptr || session->control_store() == nullptr) {
+        delete lock;
+        return JSFS_ENODEV;
+    }
+    jsfs::control::LockService locks(session->control_store());
+    const jsfs::Status s = locks.Release(std::move(lock->impl));
+    delete lock;
+    return MapStatus(s);
 }
 
 namespace jsfs::client {

@@ -15,11 +15,12 @@ add_executable(jsfs_daemon
   inode_cache.cc
   data_host.cc
   fuse_ops.cc
+  invalidator.cc
   main.cc
 )
 
 target_include_directories(jsfs_daemon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(jsfs_daemon PRIVATE jsfs_meta jsfs_pool ${FUSE3_LIBRARIES})
+target_link_libraries(jsfs_daemon PRIVATE jsfs_meta jsfs_pool jsfs_control ${FUSE3_LIBRARIES})
 target_include_directories(jsfs_daemon PRIVATE ${FUSE3_INCLUDE_DIRS})
 target_compile_options(jsfs_daemon PRIVATE ${FUSE3_CFLAGS_OTHER})
 target_compile_definitions(jsfs_daemon PRIVATE FUSE_USE_VERSION=31)

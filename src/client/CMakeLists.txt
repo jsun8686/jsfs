@@ -13,4 +13,4 @@ target_include_directories(jsfs_client PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(jsfs_client PUBLIC jsfs_meta jsfs_pool)
+target_link_libraries(jsfs_client PUBLIC jsfs_meta jsfs_pool jsfs_control)

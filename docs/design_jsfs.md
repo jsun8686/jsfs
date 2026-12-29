@@ -220,10 +220,10 @@ jsfs/
 │   │   └── src/                           # superblock.cc metablock.cc dir_tree.cc extent_tree.cc
 │   │                                      # allocator.cc repair_scan.cc
 │   ├── control/                           # FS 自定义控制面
-│   │   ├── include/                       # control_store.h cluster.h lock.h
-│   │   ├── store_service/                 # server.cc/.h kv_lease.cc
-│   │   ├── proto/                         # protobuf wire 定义
-│   │   └── src/                           # cluster.cc lock.cc mesh.cc
+│   │   ├── include/                       # frame.h control_store.h cluster.h lock.h mesh.h
+│   │   │                                  # kv_lease.h store_service.h
+│   │   ├── src/                           # frame.cc store_client.cc cluster.cc lock.cc mesh.cc
+│   │   └── store_service/                 # store_service.cc kv_lease.cc server.cc（jsfs_store bin）
 │   ├── daemon/                            # FUSE daemon
 │   │   ├── fuse_ops.cc  inode_cache.cc  data_host.cc
 │   │   ├── session.cc  daemon_control.cc  main.cc
@@ -590,7 +590,7 @@ public:
 
 **双轮部署形态**：
 
-- host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK 无控制面 bootstrap：读池文件头发现参数（world/dram/hbm），rank 经 `JSFS_RANK` 环境变量指定（默认 1），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）；M5 后由 store_service 替换。
+- host 轮（WSL/CI 默认）：单池单文件 `{data_dir}/jsfs_pool_<fsid>`，所有 rank 进程 mmap 同一文件；mkfs（rank 0 格式化）、daemon（每 rank 一个）、SDK（每 rank 一个）各自 Join；跨 rank 段 = 同文件不同偏移 memcpy。SDK bootstrap 双模式：配置 `jsfs_config_t.store_url`（`host:port`）时连接 store_service 读 `pool:<fsid>` 记录发现 data_dir（mkfs `--store` 时注册），rank 经 `JSFS_RANK` 环境变量指定（默认 1）；未配置 store_url 时读池文件头发现参数（world/dram/hbm），data_dir 经 `JSFS_DATA_DIR`（默认 /dev/shm）。
 - 设备轮（真机，`JSFS_MF_DEVICE=1` 开启）：池文件保留 bootstrap 元数据与状态页；每 rank 8KiB 状态区 = 4KiB 状态页 + 4KiB 描述符交换页（MemExport 描述符经池文件交换，同机免 TCP）；池文件不含 device 带字节，device 带 = 每 rank 进程内 aclrtMalloc 的 HBM arena（`GvaToLocalPtr` 返回 HBM 指针）。EID 经配置文件解析（`JSFS_EID_CONF`，每行 32 hex、按 rank 序，思路同 dsa_rmt 的 eid_resolver）。
 - 通道拓扑：单 endpoint（本地 EID，UB_CTP）+ 单 multi-channel 实体（`asc::make_multi_channel_handle`，count = world−1，共享 Jetty；对偶规则 pair (i,j) 低序 CLIENT、高序侧 SERVER，端口/命名对称公式）。组内通道归实体所有、只能经实体使用：kernel 接收实体 device 地址，从 owned 句柄区（实体布局 {24B 头 + remote_info×N + ChannelHandle×N}）原位 GM 读句柄按 channel_idx 路由；host 不回读句柄、不对组内通道做独立操作，销毁统一走 `destroy_multi_channel_handle`。
 - 递交模型：单次 kernel launch 处理整轮混合 peer 段表（段表 32B/段：{dst, src, len, dir, channel_idx}，host 按 peer 排序）；kernel 内按通道分相执行——SIMT 批句柄建立即绑定单通道（"Every lane must pass the same channel"），一个批无法表达混通道轮次，故逐相切换批句柄；相内 1024-lane 并行构造 WQE、队列满 batch_commit+drain+重试、per-core 64B 状态槽 {phase, done, first_failed}；own-rank host 带段不经 kernel，host 侧 aclrtMemcpy 直达。launch 次数由 P（peer 数）摊到 1，commit 仍逐相一次。
@@ -602,38 +602,57 @@ public:
 ```cpp
 class IControlStore {
 public:
-    virtual Status Get(std::string_view key, std::string* val) = 0;
-    virtual Status Set(std::string_view key, std::string_view val) = 0;
-    virtual Status Cas(std::string_view key, std::string_view expect, std::string_view val) = 0;
-    virtual Status Lease(std::string_view key, uint32_t ttl_ms, uint64_t* token) = 0;
-    virtual Status Renew(std::string_view key, uint64_t token, uint32_t ttl_ms) = 0;
-    virtual Status Watch(std::string_view prefix, WatchCb cb) = 0;
+    virtual Status Get(const std::string& key, std::string* val) = 0;
+    virtual Status Set(const std::string& key, const std::string& val) = 0;
+    virtual Status Cas(const std::string& key, const std::string& expect,
+                       const std::string& val) = 0;
+    virtual Status Lease(const std::string& key, uint32_t ttl_ms, uint64_t* token) = 0;
+    virtual Status Renew(const std::string& key, uint64_t token, uint32_t ttl_ms) = 0;
+    virtual Status Watch(const std::string& prefix, WatchCb cb) = 0;
 };
 
-class IClusterManager {
+class ClusterManager {
 public:
-    virtual Status Join(const MemberInfo&) = 0;
-    virtual Status Leave() = 0;
-    virtual std::vector<MemberInfo> Members() = 0;
-    virtual Status ElectLeader(std::string_view scope, LeaderCb cb) = 0;
+    explicit ClusterManager(StoreClient* store);
+    Status Join(const std::string& fsid, uint32_t rank, const std::string& endpoint,
+                uint32_t ttl_ms);
+    Status Leave();
+    Status Members(const std::string& fsid, std::vector<MemberInfo>* out);
+    Status ElectLeader(const std::string& fsid, const std::string& scope, uint32_t ttl_ms,
+                       LeaderCb cb);
+    void StopLeader();
+    bool IsLeader() const;
 };
 
-class ILockService {
+class LockService {
 public:
-    virtual Status Acquire(uint64_t ino, LockMode, uint32_t ttl_ms, LockHandle** out) = 0;
-    virtual Status Renew(LockHandle*) = 0;
-    virtual Status Release(LockHandle*) = 0;
+    explicit LockService(StoreClient* store);
+    Status Acquire(uint64_t fsid, uint64_t ino, LockMode mode, uint32_t ttl_ms,
+                   std::unique_ptr<LockHandle>* out);
+    Status Release(std::unique_ptr<LockHandle> handle);
 };
 ```
+
+**控制面键规范**（store_service 全局键空间）：
+
+| 键 | 值 | 用途 |
+| --- | --- | --- |
+| `pool:<fsid>` | data_dir 路径 | mkfs 注册，SDK store_url bootstrap 发现 |
+| `inval:<fsid>:<ino>` | layout epoch | SDK commit 发布，daemon watch 订阅后 notify |
+| `member:<fsid>:<rank>` | endpoint | cluster 成员（LEASE，心跳续租） |
+| `leader:<fsid>:<scope>` | 空 | leader 竞选（LEASE） |
+| `lock:<fsid>:<ino>` | 空 | 咨询锁（LEASE，token 即 fencing） |
+
+store_service 为独立进程单实例（bin `jsfs_store`，默认端口 7788，`--host`/`--port` 可配）；`script/cluster/bootstrap.sh` 拉起服务并可选执行 mkfs 注册池记录。
 
 **接口语义**：
 
 | 接口 | 语义 |
 | --- | --- |
-| IControlStore | 控制面底座 KV：Get/Set/CAS/Lease（TTL 签发）/Renew（续租）/Watch（前缀订阅）；由自研 store_service 实现 |
-| IClusterManager | 成员与 leader：Join 注册并启动心跳续租；Members 含 TTL 存活判定；ElectLeader 经 CAS+TTL 竞选。全部经 IControlStore 实现，无自有存储 |
-| ILockService | 咨询式分布式锁：键 `lock:<fsid>:<ino>`，CAS+lease；Acquire 返回含全局单调 fencing token 的句柄；Renew 后台续租；持有者崩溃由 lease 过期自动释放 |
-| mesh | daemon 间 TCP+protobuf 链路（`control/src/mesh.cc`，无适配接口头）：PublishInvalidate / Subscribe，best-effort，失败静默降级 |
+| IControlStore | 控制面底座 KV：Get/Set/CAS/Lease（TTL 签发，可选 value 随租约存储）/Renew（续租）/Watch（前缀订阅，写操作异步推送 EVENT 帧）；由自研 store_service 实现（TCP + 自研二进制帧：16B 头 {magic, total_len, request_id, opcode, flags} + 小端 TLV payload） |
+| ClusterManager | 成员与 leader：Join 注册（LEASE + 心跳续租 ttl/3）；Members 经 Scan 前缀枚举（TTL 过期即淘汰）；ElectLeader 经 LEASE 竞选 + 后台续租（ttl/2），失主回调 LeaderCb(false) 后重新竞选。全部经 IControlStore 实现，无自有存储 |
+| LockService | 咨询式分布式锁：键 `lock:<fsid>:<ino>`，LEASE 签发 token；Acquire 返回含全局单调 fencing token 的句柄（后台续租线程 ttl/3）；持有者崩溃由 lease 过期自动释放 |
+| mesh | daemon 间 TCP+自研帧链路（`control/src/mesh.cc`，无适配接口头）：Publish / Subscribe（前缀），best-effort，失败静默降级 |
 
 **`meta/include/meta_access.h` / `dir_tree.h` / `extent_tree.h` / `allocator.h`**（daemon 与 client 共用）：
 
@@ -698,7 +717,7 @@ Status SliceReserve(uint64_t bytes);
 - **probe 三要素** = {generation, sequence, version_field}；本地 probe 为一次解引用，远端 probe 为一次 ≤128B 拷贝。
 - **硬规则**：控制操作（open/prepare/commit/unlink/rename）永远重验证；FUSE 内核超时 ≤ daemon 剩余 TTL（entry_timeout/attr_timeout 下发时取 min），避免内核缓存活得比 daemon 缓存久。
 - **TTL 默认值**：dentry/inode/目录页 1s，negative 100~250ms；本地块 probe 免费，无 TTL 需求。
-- 失效 hint（mesh，best-effort）：收到即清条目并触发 `fuse_lowlevel_notify_inval`；丢失由分层验证兜底，正确性不受影响。
+- 失效 hint（store watch + daemon 间 mesh，best-effort）：SDK commit 发布 `inval:<fsid>:<ino>`，daemon（Invalidator）经 store Watch 与 mesh Subscribe 收到即触发 `fuse_lowlevel_notify_inval`；丢失由分层验证兜底，正确性不受影响。
 - 缓存对象：Dentry / Negative / Inode 属性 / 目录页 / extent plan（Host 回退用）；容量 LRU + 硬上限；daemon 重启全丢。
 
 #### 4.3.2 NPU open 五步（"编译"）
@@ -729,7 +748,7 @@ Status SliceReserve(uint64_t bytes);
 
 #### 4.3.4 分布式锁（咨询式）
 
-- 键 `lock:<fsid>:<ino>`；`Acquire = store.CAS(key, expect_empty, {owner_uuid, token})` + lease TTL；fencing token 全局单调（store 计数键 CAS 递增）。
+- 键 `lock:<fsid>:<ino>`；`Acquire = store.Lease(key, ttl)`，返回 token 即 fencing；fencing token 全局单调（store_service 内存计数器签发）。
 - `Renew` 后台续租；持有者崩溃 → lease 过期自动释放；leader/成员变化不影响锁语义（不依赖 leader）。
 - 语义为咨询式：不持锁的写入不拦截；正确性边界在文档明示（见 §6.3）。
 
@@ -757,8 +776,8 @@ Status SliceReserve(uint64_t bytes);
 | --- | --- | --- | --- |
 | FS↔池（数据面） | memfabric libmf_smem（用户安装） | smem_ralloc 系 API | extend/copy/device_copy_batch |
 | FS↔池（控制） | libmf_smem | smem_ralloc init/create/join | 单池 bootstrap；不复用其内部 RPC 作 FS 语义通道 |
-| daemon/SDK↔store_service | TCP + protobuf（自研，`control/proto/`） | GET/SET/CAS/LEASE/RENEW/WATCH | bootstrap 发现、成员、锁、fencing |
-| daemon↔daemon（mesh） | TCP + protobuf | InvalidateNotify / MemberEvent | 失效 hint、事件广播（best-effort） |
+| daemon/SDK↔store_service | TCP + 自研二进制帧（`control/src/frame.cc`） | GET/SET/CAS/LEASE/RENEW/RELEASE/WATCH/SCAN | bootstrap 发现、成员、锁、fencing、失效发布 |
+| daemon↔daemon（mesh） | TCP + 自研二进制帧 | MESH_MSG（前缀订阅） | 失效 hint、事件广播（best-effort） |
 | FUSE | /dev/fuse（libfuse3 lowlevel） | 内核协议 | Host POSIX 应用 |
 
 ### 5.2 控制面、数据面分离
@@ -895,7 +914,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | 底座 | 自研轻量池 mf_adapter：host 轮零外部依赖；设备轮 JSFS_WITH_MF=ON（libascendcl/libhcomm，CANN ≥ 9.2.1 asccomm 头，仅真机环境编译） |
 | CANN | 仅可选目标编译期需要（npu/、examples/aicore_operator、npu_it）；公开头零 CANN 依赖 |
 | FUSE | libfuse3（lowlevel API） |
-| 构建 | CMake ≥ 3.20；C++20；protobuf；pybind11（python wheel）；gtest |
+| 构建 | CMake ≥ 3.20；C++20；pybind11（python wheel，M5-C）；控制面为自研二进制帧（无 protobuf）；单测内置轻量 harness |
 | 平台 | Linux（aarch64 优先），glibc ≥ 2.28 |
 
 ---
@@ -926,7 +945,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | M2 元数据子系统（~3w） | superblock/metablock/dir_tree/extent_tree/allocator/repair_scan；mkfs 工具 | 字节布局对照模型测试；多进程目录树共享；quarantine/ABA 用例通过 |
 | M3 FUSE daemon（~3w） | fuse_ops 全集 + inode_cache（分层验证）+ data_host 回退 + session | POSIX 子集集成测试；分层验证/TTL/strict 行为符合 §4.3.1 |
 | M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter 轻量池（GVA 编址 + 批量段表引擎：host 轮 + AIV 设备轮） | mock 全链路通过（含 daemon↔SDK 互操作）；引擎语义用例集 host 轮全绿；设备轮真机跑通同构用例 |
-| M5 控制面与 Python（~2w） | store_service/cluster/lock/mesh；pybind11 wheel；分布式锁 API | 锁/成员/失效 hint 集成测试；降级模式验证；python 示例通过 |
+| M5 控制面与 Python（~2w） | store_service/cluster/lock/mesh（自研帧）；SDK store_url bootstrap + daemon 失效链路（Invalidator）+ jsfs_lock/unlock；pybind11 wheel | 锁/成员/失效 hint 集成测试；降级模式验证；python 示例通过 |
 | M6 真机实测与长稳（~2w） | npu_it 全套；性能三口径基线；部署手册（script/deploy） | 发布准入（§8.4）全部满足 |
 
 **人力**：核心 2 人 × 13 周量级；关键路径为 M2→M3（元数据正确性）与 M4（数据面闭环）。

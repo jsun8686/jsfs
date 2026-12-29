@@ -12,6 +12,7 @@
 #include "meta_access.h"
 #include "pool_backend.h"
 #include "status.h"
+#include "store_client.h"
 #include "stream_mgr.h"
 #include "superblock.h"
 
@@ -24,6 +25,8 @@ struct SessionConfig {
     uint64_t prefetch_bytes = 0;
     void* stream = nullptr;
     std::string data_dir = "/dev/shm";
+    std::string store_host;
+    uint16_t store_port = 0;
 };
 
 class Session {
@@ -46,6 +49,9 @@ public:
 
     StreamMgr* streams();
 
+    control::StoreClient* control_store() const;
+    std::string InvalKey(uint64_t ino_value) const;
+
     Status AllocDeviceBuffer(uint64_t size, uint64_t* dva);
     bool DeviceBufferValid(uint64_t dva, uint64_t size) const;
     Gva arena_base() const;
@@ -55,6 +61,7 @@ public:
 private:
     Status EnsureArena();
     Status LoadRoot();
+    Status BindControlStore();
 
     SessionConfig config_;
     std::unique_ptr<pool::IPoolBackend> backend_;
@@ -62,6 +69,7 @@ private:
     std::unique_ptr<meta::MetaStore> store_;
     std::unique_ptr<meta::DirTree> dir_tree_;
     std::unique_ptr<meta::ExtentTree> extent_tree_;
+    std::unique_ptr<control::StoreClient> control_store_;
     StreamMgr streams_;
     Gva root_gva_;
     Gva arena_base_;
