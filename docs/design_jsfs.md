@@ -195,14 +195,16 @@ jsfs/
 ├── include/
 │   └── jsfs.h                             # 唯一对外 C 头：版本/错误码/11 函数/全部类型
 ├── python/                                # 训练推理入口（独立 wheel）
-│   ├── jsfs_module.cc                     # pybind11 绑定 C ABI（host 轮读写/锁）
+│   ├── jsfs_module.cc                     # pybind11 绑定 C ABI（host 轮读写）
 │   ├── setup.py                           # pip wheel 打包（JSFS_BUILD 指向静态库）
-├── script/                                # 版本生命周期
+├── script/                                # 版本生命周期：构建/打包/安装
+│   ├── build_and_pack.sh                  # 一键构建 + install 归集 + wheel + .run 打包
+│   ├── run_pkg_maker/                     # run_header.sh make_run.sh install.sh uninstall.sh selftest.sh
 │   └── cluster/bootstrap.sh               # 拉起 jsfs_store + 可选 mkfs 注册池记录
-├── deploy/                                # 运行生命周期：拉起/挂载/编排（每次挂载，M6）
-│   ├── systemd/jsfs-daemon@.service  jsfs-store@.service
-│   ├── jsfs-mount.sh  jsfs-umount.sh  jsfs-status.sh
-│   └── cluster/bootstrap.sh  teardown.sh
+├── deploy/                                # 运行生命周期：挂载/卸载/状态/清理
+│   ├── jsfs-mount.sh  jsfs-umount.sh  jsfs-status.sh  selftest.sh
+│   ├── systemd/jsfs-daemon@.service  jsfs-store.service
+│   └── cluster/teardown.sh
 ├── src/
 │   ├── common/
 │   │   ├── include/                       # gva.h status.h layout_codec.h log.h
@@ -690,7 +692,7 @@ Status SliceReserve(uint64_t bytes);
 | 私有实现 | `src/**` 其余 | 单模块内部 |
 
 - 用户视角只有 client 一层：锁不对外暴露，用户感知不到 control 模块（元数据互斥由 daemon 内部完成）；`IPoolBackend`/`IControlStore` 等均为内部适配接口。
-- `cmake --install` 仅安装 `include/jsfs.h`、`libjsfs_client`、daemon 二进制、tools；examples/tests 只允许 include 公开头。
+- 安装与分发（as-built）：`cmake --install` 在默认前缀（/usr/local）时重定向到源内 `output/`，归集 `include/{jsfs.h,store_client.h}`、`lib64/libjsfs_client.so`（SHARED，另保留静态库供内部链接）、`bin/{jsfs_daemon,jsfs_store,jsfs_mkfs,jsfs_bench}`、`deploy/`、`script/cluster/`；`script/build_and_pack.sh` 一键构建 + 归集 + wheel + 打自解压 `.run` 包（`script/run_pkg_maker/`：tar payload + shell header），安装至 `/usr/local/jsfs/<version>` + `latest` 符号链接 + `set_env.sh`，支持 `--install-path/--uninstall/--skip-wheel`；examples/tests 只允许 include 公开头。
 
 ### 4.3 关键算法 / 逻辑
 
@@ -883,12 +885,14 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 - 锁与集群：Acquire/Renew/TTL 释放/持有者崩溃/leader 选举/成员失效检测；双 daemon 并发元数据互斥（§4.3.4）。
 - FUSE POSIX 子集：挂载全操作 + direct_io 语义 + FUSE 超时 ≤ TTL 校验。
 - 故障注入：daemon kill、store_service kill、CRC 注入、请求超时重试幂等。
+- 部署件与分发：`deploy/selftest.sh`（mount→写读→status→umount→teardown 全链路）与 `script/run_pkg_maker/selftest.sh`（.run 打包→安装→校验→卸载）纳入 ctest（jsfs.deploy / jsfs.pkg）。
+- 性能基线：`jsfs_bench`（copy=引擎批量拷吞吐、meta=Lookup/ReadBlock 延迟分位、fuse=顺序带宽与小 IO 延迟），ctest 冒烟 jsfs.bench。
 
 ### 8.3 真机测试（npu_it，目标机型）
 
 - 跨节点/跨 rank/跨卡数据校验；批量段数与分批递交正确性；异步执行与 stream 同步语义。
 - 崩溃注入：prepare 后 kill（读零回滚）、commit 后 kill（已发布）、torn superblock（A/B 择旧）。
-- 性能口径（§10.4）与 24h 长稳（无泄漏、无版本漂移）。
+- 性能口径（§2.4，host 轮基线经 `jsfs_bench`：copy/meta/fuse 三 suite，真机复测同构口径）与 24h 长稳（无泄漏、无版本漂移）。
 
 ### 8.4 发布准入
 
@@ -938,7 +942,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | M3 FUSE daemon（~3w） | fuse_ops 全集 + inode_cache（分层验证）+ data_host 回退 + session | POSIX 子集集成测试；分层验证/TTL/strict 行为符合 §4.3.1 |
 | M4 NPU 数据面（~3w） | plan_builder/npu_io/stream_mgr/cabi；mf_adapter 轻量池（GVA 编址 + 批量段表引擎：host 轮 + AIV 设备轮） | mock 全链路通过（含 daemon↔SDK 互操作）；引擎语义用例集 host 轮全绿；设备轮真机跑通同构用例 |
 | M5 控制面与 Python（~2w） | store_service/cluster/lock（自研帧）；SDK store_url bootstrap + daemon 失效链路（Invalidator，store watch 统一通道）+ daemon 元数据写锁；pybind11 wheel | 锁/成员/失效 hint 集成测试；双 daemon 元数据互斥；降级模式验证；python 示例通过 |
-| M6 真机实测与长稳（~2w） | npu_it 全套；性能三口径基线；部署手册（script/deploy） | 发布准入（§8.4）全部满足 |
+| M6 真机实测与长稳（~2w） | npu_it 全套；性能三口径基线（`jsfs_bench`，host 轮已就位）；部署件（deploy/ 挂载生命周期 + `.run` 安装包已交付，systemd/真机验证进行中） | 发布准入（§8.4）全部满足 |
 
 **人力**：核心 2 人 × 13 周量级；关键路径为 M2→M3（元数据正确性）与 M4（数据面闭环）。
 

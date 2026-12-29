@@ -34,6 +34,23 @@ if(JSFS_WITH_PYTHON)
   add_subdirectory(python)
 endif()
 
+if(CMAKE_INSTALL_PREFIX STREQUAL "/usr/local")
+  set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/output" CACHE PATH "install root" FORCE)
+endif()
+
+install(FILES include/jsfs.h include/store_client.h DESTINATION include)
+install(TARGETS jsfs_client_shared jsfs_mkfs jsfs_store jsfs_bench
+        LIBRARY DESTINATION lib64
+        ARCHIVE DESTINATION lib64
+        RUNTIME DESTINATION bin)
+if(TARGET jsfs_daemon)
+  install(TARGETS jsfs_daemon RUNTIME DESTINATION bin)
+endif()
+install(DIRECTORY deploy/ DESTINATION deploy
+        FILES_MATCHING PATTERN "*.sh" PATTERN "*.service" PATTERN "*.env.example")
+install(DIRECTORY script/cluster DESTINATION script
+        FILES_MATCHING PATTERN "*.sh")
+
 if(JSFS_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)

@@ -17,6 +17,9 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 - 失效链路统一走 store watch（无 daemon 互联）：SDK commit / daemon 写完成（Invalidator 异步队列去抖合并）发布 `inval:<fsid>:<ino>`
 - `JSFS_EID_CONF` 兼容平文本（每行 32 hex、按 rank 序）与 hccl_rootinfo.json
 - Python 绑定（M5-C）：`JSFS_WITH_PYTHON=ON`（默认，需 python3-dev + pybind11，WSL：`apt install python3-pip python3-pybind11`），产出 `build/python/jsfs*.so`；wheel：`cd python && JSFS_BUILD=<abs build> python3 -m pip wheel . -w dist --no-build-isolation`
+- 性能基线（M6）：`jsfs_bench --fsid <id> --suite copy,meta|fuse [--mount dir] [--rounds N] [--csv file]`（copy=引擎吞吐、meta=延迟分位、fuse=带宽）
+- 安装分发（M6）：`cmake --install build`（默认前缀重定向到源内 `output/`）；`bash script/build_and_pack.sh` 一键构建+归集+wheel+自解压包（`output/jsfs-<ver>_<os>_<arch>.run`，装至 `/usr/local/jsfs/<version>` + `latest` + `set_env.sh`）
+- 部署件（M6）：`deploy/jsfs-mount.sh|--fsid|--mount|--store`、`jsfs-umount.sh`、`jsfs-status.sh`、`cluster/teardown.sh`、systemd 单元（`deploy/systemd/`，EnvironmentFile `/etc/jsfs/*.env`）；自验 `bash deploy/selftest.sh`
 - 构建目录：`build/`；单测二进制：`build/tests/test_*`
 
 ## 结构
@@ -34,7 +37,11 @@ src/daemon              FUSE daemon（M3）+ invalidator（M5 失效链路，sto
 src/client              SDK：cabi/fs_client/plan_builder/npu_io/stream_mgr（M4；store_url bootstrap，失效发布随 commit）
 python/                 pybind11 模块 + setup.py（wheel）
 script/cluster/         bootstrap.sh（拉起 jsfs_store + mkfs 注册）
+script/run_pkg_maker/   .run 自解压安装包（run_header/make_run/install/uninstall/selftest）
+script/build_and_pack.sh 一键构建+归集+wheel+打包
+deploy/                 运行生命周期：mount/umount/status/selftest + systemd + cluster/teardown
 examples/               py_training.py（python SDK 示例）
+tools/                  mkfs + jsfs_bench（性能基线）
 tests/unit              单测；tests/integration FUSE/SDK/控制面/python 互操作测试
 ```
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=JSFS control store service
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/jsfs/store.env
+ExecStart=/usr/local/jsfs/latest/bin/jsfs_store --host ${JSFS_STORE_HOST} --port ${JSFS_STORE_PORT}
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

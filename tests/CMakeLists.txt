@@ -101,3 +101,16 @@ endif()
 
 add_test(NAME jsfs.mkfs
          COMMAND $<TARGET_FILE:jsfs_mkfs> --fsid 0x1234ABCD --world 4 --dram 268435456)
+
+add_test(NAME jsfs.deploy
+         COMMAND bash ${CMAKE_SOURCE_DIR}/deploy/selftest.sh)
+set_tests_properties(jsfs.deploy PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "JSFS_BIN_DIR=${CMAKE_BINARY_DIR}")
+
+add_test(NAME jsfs.bench
+         COMMAND bash -c
+         "fsid=0x77f$RANDOM$RANDOM; $<TARGET_FILE:jsfs_mkfs> --fsid $fsid --world 4 --dram 536870912 --hbm 268435456 >/dev/null && out=$($<TARGET_FILE:jsfs_bench> --fsid $fsid --suite copy,meta --rounds 5) && echo \"$out\" | grep -q 'suite=copy' && echo \"$out\" | grep -q 'suite=meta' && rm -f /dev/shm/jsfs_pool_*77f* /dev/shm/jsfs_loc_*77f*")
+
+add_test(NAME jsfs.pkg
+         COMMAND bash ${CMAKE_SOURCE_DIR}/script/run_pkg_maker/selftest.sh)
+set_tests_properties(jsfs.pkg PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)

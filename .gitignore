@@ -6,3 +6,6 @@ compile_commands.json
 *.a
 *.so
 Testing/
+output/
+python/dist/
+python/build/
