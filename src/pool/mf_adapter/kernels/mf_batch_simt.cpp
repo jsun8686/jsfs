@@ -220,7 +220,7 @@ extern "C" __global__ __aicore__ void mf_batch_copy(uint64_t segs, uint64_t segC
             statusSlot[1] = 0;
             statusSlot[2] = 0xFFFFFFFFull;
             statusSlot[0] = MF_STATUS_DONE;
-            asc_threadfence();
+            dsb(mem_dsb_t::DSB_DDR);
         }
         return;
     }
