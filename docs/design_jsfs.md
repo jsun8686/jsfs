@@ -971,7 +971,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | 池服务 | jsfs_poold 独立进程（默认端口 7789）；mkfs `--store`/`--poold` 必填 |
 | CANN | 仅可选目标编译期需要（mf kernel、真机测试）；公开头零 CANN 依赖 |
 | FUSE | libfuse3（lowlevel API，fuse3 pkg-config / libfuse3-dev）；部署必装，configure 缺失即 FATAL 终止 |
-| 构建 | CMake ≥ 3.20；C++20；pybind11（python wheel，JSFS_WITH_PYTHON 默认 ON，缺失 FATAL，显式 OFF 可跳过）；控制面/池服务为自研二进制帧（无 protobuf）；单测内置轻量 harness。可选组件门控原则：显式开启（JSFS_WITH_MF/JSFS_WITH_PYTHON）后依赖缺失一律 FATAL，不做静默降级 |
+| 构建 | CMake ≥ 3.20；C++20；pybind11（python wheel，JSFS_WITH_PYTHON 默认 ON，缺失 FATAL，显式 OFF 可跳；经 `python3 -m pybind11 --cmakedir` 与解释器配套发现，Python ≥ 3.12 需 pybind11 ≥ 2.11.2）；控制面/池服务为自研二进制帧（无 protobuf）；单测内置轻量 harness。可选组件门控原则：显式开启（JSFS_WITH_MF/JSFS_WITH_PYTHON）后依赖缺失一律 FATAL，不做静默降级 |
 | 平台 | Linux（aarch64 优先），glibc ≥ 2.28 |
 
 ---

@@ -1037,6 +1037,8 @@ void JsStatfs(fuse_req_t req, fuse_ino_t ino)
 
 }  // namespace
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 const struct fuse_lowlevel_ops* GetFuseOps()
 {
     static const struct fuse_lowlevel_ops ops = {
@@ -1066,5 +1068,6 @@ const struct fuse_lowlevel_ops* GetFuseOps()
     };
     return &ops;
 }
+#pragma GCC diagnostic pop
 
 }  // namespace jsfs::daemon
