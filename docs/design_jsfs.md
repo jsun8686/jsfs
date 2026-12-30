@@ -967,7 +967,7 @@ VALID --失效 hint--> INVALIDATING（清内核缓存）--> DEAD（引用归零�
 | 项 | 要求 |
 | --- | --- |
 | 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型）；开发/CI 可无卡（posix_shm 后端全链路） |
-| 后端 | posix_shm：零外部依赖（WSL 全链路默认）；mf：JSFS_WITH_MF=ON（libascendcl/libhcomm，CANN ≥ 9.2.1 asccomm 头，仅真机环境编译，设备轮唯一执行形态） |
+| 后端 | posix_shm：零外部依赖（WSL 全链路默认）；mf：JSFS_WITH_MF=ON（libascendcl/libhcomm，CANN ≥ 9.2.1 asccomm 头，仅真机环境编译，设备轮唯一执行形态）；AscendC fatbin 面向 SOC_VERSION 编译（默认 ascend950pr_9599，`-D SOC_VERSION=` 可覆盖，板型经 `npu-smi info -t board -i <id>` 确认） |
 | 池服务 | jsfs_poold 独立进程（默认端口 7789）；mkfs `--store`/`--poold` 必填 |
 | CANN | 仅可选目标编译期需要（mf kernel、真机测试）；公开头零 CANN 依赖 |
 | FUSE | libfuse3（lowlevel API，fuse3 pkg-config / libfuse3-dev）；部署必装，configure 缺失即 FATAL 终止 |

@@ -74,10 +74,11 @@ ctest --test-dir build --output-on-failure
 构建选项：
 
 | 选项 | 默认 | 说明 |
-| --- | --- | --- |
+| --- | --- |
 | JSFS_WITH_MF | OFF | 编译 NPU 设备数据面（需 ASCEND_HOME_PATH 环境指向 CANN） |
 | JSFS_WITH_PYTHON | ON | 构建 Python 绑定模块（需 python3-dev + pybind11） |
 | JSFS_BUILD_TESTS | ON | 构建测试 |
+| SOC_VERSION | ascend950pr_9599 | AscendC kernel fatbin 目标芯片型号（`-D SOC_VERSION=` 可覆盖；板型经 `npu-smi info -t board -i <id>` 确认） |
 
 无卡环境（含 WSL）默认以 posix_shm 后端完成全部功能链路验证；真机加 `-DJSFS_WITH_MF=ON` 激活设备数据面。
 
