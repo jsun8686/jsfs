@@ -26,8 +26,10 @@ JSFS 是面向昇腾 NPU 集群的共享内存文件系统：以 GVA（全局虚
 | 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型）；x86_64 Linux 可做功能验证（posix_shm 后端） |
 | 操作系统 | Linux，glibc ≥ 2.28（aarch64 优先） |
 | CANN | 仅真机数据面（mf 后端）需要，≥ 9.2.1（含 asccomm 头） |
-| FUSE | libfuse3（lowlevel），/dev/fuse 可读写 |
-| Python | 3.x + pip3（使用 Python SDK 时） |
+| FUSE | libfuse3（lowlevel，构建需 fuse3 pkg-config / libfuse3-dev），/dev/fuse 可读写 |
+| Python | 3.x + pip3（使用 Python SDK 时）；从源码构建还需 python3-dev + pybind11 |
+
+FUSE 挂载是 host POSIX 路径的唯一入口且文件创建依赖 jsfs_daemon，libfuse3 为部署必装项：configure 阶段 fuse3 缺失直接报错终止。JSFS_WITH_PYTHON 默认 ON，python3-dev 或 pybind11 缺失同样报错终止（显式 `-DJSFS_WITH_PYTHON=OFF` 可跳过 Python 组件）。
 
 Python 绑定以 wheel 分发，其 ABI 标签与构建机 Python 版本绑定（如 cp310 对应 Python 3.10）。安装机 Python 版本不一致时 wheel 会跳过安装，需在目标机安装 pybind11 与编译器后从源码构建（`python/` 目录，`JSFS_BUILD=<构建目录> python3 -m pip wheel .`）。
 

@@ -6,8 +6,9 @@ if(PkgConfig_FOUND)
 endif()
 
 if(NOT FUSE3_FOUND)
-  message(STATUS "fuse3 not found, jsfs_daemon is not built")
-  return()
+  message(FATAL_ERROR
+    "fuse3 not found: jsfs_daemon is a required component, "
+    "install libfuse3-dev (fuse3 pkg-config) and reconfigure")
 endif()
 
 add_executable(jsfs_daemon

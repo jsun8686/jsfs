@@ -45,7 +45,6 @@ int main(int argc, char** argv)
     uint64_t fsid = 0;
     uint32_t rank = 0;
     uint32_t peer_rank = 1;
-    uint32_t world = 4;
     std::string poold_addr;
     std::string phase;
 
@@ -58,8 +57,6 @@ int main(int argc, char** argv)
             rank = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
         } else if (key == "--peer-rank") {
             peer_rank = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
-        } else if (key == "--world") {
-            world = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
         } else if (key == "--poold") {
             poold_addr = value;
         } else if (key == "--phase") {
@@ -69,7 +66,7 @@ int main(int argc, char** argv)
 
     if (fsid == 0 || poold_addr.empty() || (phase != "submit" && phase != "verify")) {
         std::fprintf(stderr,
-                     "usage: mf_rank_probe --fsid <id> --rank N --peer-rank N --world N "
+                     "usage: mf_rank_probe --fsid <id> --rank N --peer-rank N "
                      "--poold host:port --phase submit|verify\n");
         return 2;
     }
@@ -158,7 +155,7 @@ int main(int argc, char** argv)
         }
         const uint8_t* bytes = static_cast<const uint8_t*>(view.ptr);
         bool matched = false;
-        for (int waited = 0; waited < kVerifyTimeoutMs / 50; ++waited) {
+        for (uint32_t waited = 0; waited < kVerifyTimeoutMs / 50; ++waited) {
             matched = true;
             for (uint64_t i = 0; i < kTotalBytes; ++i) {
                 if (bytes[i] != PatternByte(i, peer_rank)) {

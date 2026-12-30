@@ -12,7 +12,8 @@ if command -v python3 >/dev/null 2>&1 && python3 -c "import pybind11" >/dev/null
     rm -rf "${PROJECT_DIR}/python/dist"
     (cd "${PROJECT_DIR}/python" && JSFS_BUILD="${BUILD_DIR}" python3 -m pip wheel . -w dist --no-build-isolation >/dev/null)
 else
-    echo "build_and_pack: pybind11 unavailable, package without wheel"
+    echo "build_and_pack: pybind11 unavailable" >&2
+    exit 1
 fi
 
 bash "${PROJECT_DIR}/script/run_pkg_maker/make_run.sh"

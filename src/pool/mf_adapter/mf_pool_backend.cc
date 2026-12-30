@@ -594,12 +594,10 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
                             0x100000001B3ull;
 
     std::vector<RoundSegment> plan;
-    bool from_cache = false;
     auto it = impl_->fingerprints.find(hash_t);
     const uint64_t pool_sequence = GetU64(impl_->map, 40);
     if (it != impl_->fingerprints.end() && it->second.pool_sequence == pool_sequence) {
         plan = it->second.plan;
-        from_cache = true;
         impl_->counters.fingerprint_hits += 1;
     } else {
         impl_->counters.validations += 1;

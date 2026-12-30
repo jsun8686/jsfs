@@ -33,9 +33,12 @@ mkdir -p "${PKG_DIR}/jsfs/wheel"
 if ls "${PROJECT_DIR}"/python/dist/*.whl >/dev/null 2>&1; then
     cp "${PROJECT_DIR}"/python/dist/*.whl "${PKG_DIR}/jsfs/wheel/"
 else
-    echo "make_run: wheel not found, package without python binding" >&2
-    rm -rf "${PKG_DIR}/jsfs/wheel"
+    echo "make_run: wheel not found in python/dist" >&2
+    rm -rf "${PKG_DIR}"
+    exit 1
 fi
+
+find "${PKG_DIR}/jsfs" -name "*.sh" -exec chmod +x {} \;
 
 mkdir -p "${PKG_DIR}/jsfs/script"
 cp "${PKG_MAKER_DIR}/install.sh" "${PKG_DIR}/jsfs/script/"

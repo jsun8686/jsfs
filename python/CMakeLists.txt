@@ -2,8 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 find_package(Python3 COMPONENTS Interpreter Development QUIET)
 if(NOT Python3_Development_FOUND)
-  message(STATUS "python3 development not found, jsfs python module not built")
-  return()
+  message(FATAL_ERROR
+    "python3 development not found but JSFS_WITH_PYTHON=ON, "
+    "install python3-dev and pybind11, or configure with -DJSFS_WITH_PYTHON=OFF")
 endif()
 
 list(APPEND CMAKE_PREFIX_PATH
@@ -11,8 +12,9 @@ list(APPEND CMAKE_PREFIX_PATH
 )
 find_package(pybind11 CONFIG QUIET)
 if(NOT pybind11_FOUND)
-  message(STATUS "pybind11 not found, jsfs python module not built")
-  return()
+  message(FATAL_ERROR
+    "pybind11 not found but JSFS_WITH_PYTHON=ON, "
+    "install python3-pybind11, or configure with -DJSFS_WITH_PYTHON=OFF")
 endif()
 
 pybind11_add_module(jsfs jsfs_module.cc)
