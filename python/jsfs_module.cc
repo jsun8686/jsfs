@@ -1,14 +1,12 @@
 #include <pybind11/pybind11.h>
 
-#include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
-#include "cabi_internal.h"
 #include "jsfs.h"
-#include "pool_backend.h"
-#include "session.h"
 
 namespace py = pybind11;
 
@@ -19,137 +17,36 @@ std::string ErrText(int32_t code)
     return "jsfs error code " + std::to_string(static_cast<int>(code));
 }
 
-jsfs::client::Session* CurrentSession()
+void Check(int32_t rc, const char* what)
 {
-    jsfs::client::Session* session = jsfs::client::CabiSession();
-    if (session == nullptr) {
-        throw std::runtime_error("jsfs not initialized");
+    if (rc != JSFS_OK) {
+        throw std::runtime_error(std::string(what) + " failed: " + ErrText(rc));
     }
-    return session;
 }
 
-jsfs::pool::LocalView ArenaView(jsfs::client::Session* session, uint64_t dva)
-{
-    jsfs::pool::LocalView view;
-    const jsfs::Status s = session->backend()->GvaToLocalPtr(jsfs::Gva::From(dva), &view);
-    if (s.IsError()) {
-        throw std::runtime_error("arena map failed: " + s.message());
-    }
-    return view;
-}
+struct SegField {
+    uint64_t file_offset = 0;
+    uint64_t buf_offset = 0;
+    uint64_t size = 0;
+    uint32_t is_write = 0;
+};
 
-class PyFile {
+class File {
 public:
-    explicit PyFile(jsfs_file_t* file) : file_(file) {}
-
-    PyFile(PyFile&& other) noexcept : file_(other.file_) { other.file_ = nullptr; }
-
-    PyFile& operator=(PyFile&& other) noexcept
-    {
-        if (this != &other) {
-            if (file_ != nullptr) {
-                jsfs_close(file_, 0);
-            }
-            file_ = other.file_;
-            other.file_ = nullptr;
-        }
-        return *this;
-    }
-
-    PyFile(const PyFile&) = delete;
-    PyFile& operator=(const PyFile&) = delete;
-
-    ~PyFile()
+    explicit File(jsfs_file_t* file) : file_(file) {}
+    ~File()
     {
         if (file_ != nullptr) {
             jsfs_close(file_, 0);
             file_ = nullptr;
         }
     }
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
 
-    py::bytes Read(uint64_t offset, uint64_t size)
+    jsfs_file_t* handle() const
     {
-        if (file_ == nullptr) {
-            throw std::runtime_error("file already closed");
-        }
-        if (size == 0) {
-            return py::bytes("");
-        }
-        jsfs::client::Session* session = CurrentSession();
-        uint64_t dva = 0;
-        jsfs::Status s = session->AllocDeviceBuffer(size, &dva);
-        if (s.IsError()) {
-            throw std::runtime_error("arena alloc failed: " + s.message());
-        }
-        jsfs_io_seg_t seg{};
-        seg.file_offset = offset;
-        seg.local_dva = dva;
-        seg.size = size;
-        jsfs_io_batch_t batch{};
-        batch.segs = &seg;
-        batch.count = 1;
-        int32_t rc = 0;
-        {
-            py::gil_scoped_release release;
-            rc = jsfs_submit(file_, &batch, nullptr);
-        }
-        if (rc != JSFS_OK) {
-            throw std::runtime_error("submit failed: " + ErrText(rc));
-        }
-        const jsfs::pool::LocalView view = ArenaView(session, dva);
-        return py::bytes(static_cast<const char*>(view.ptr), size);
-    }
-
-    void Write(uint64_t offset, const std::string& data)
-    {
-        if (file_ == nullptr) {
-            throw std::runtime_error("file already closed");
-        }
-        if (data.empty()) {
-            return;
-        }
-        jsfs::client::Session* session = CurrentSession();
-        uint64_t dva = 0;
-        jsfs::Status s = session->AllocDeviceBuffer(data.size(), &dva);
-        if (s.IsError()) {
-            throw std::runtime_error("arena alloc failed: " + s.message());
-        }
-        const jsfs::pool::LocalView view = ArenaView(session, dva);
-        std::memcpy(view.ptr, data.data(), data.size());
-
-        int32_t rc = 0;
-        {
-            py::gil_scoped_release release;
-            rc = jsfs_prepare_write(file_, offset, data.size());
-            if (rc == JSFS_OK) {
-                jsfs_io_seg_t seg{};
-                seg.file_offset = offset;
-                seg.local_dva = dva;
-                seg.size = data.size();
-                seg.is_write = 1;
-                jsfs_io_batch_t batch{};
-                batch.segs = &seg;
-                batch.count = 1;
-                rc = jsfs_submit(file_, &batch, nullptr);
-            }
-            if (rc == JSFS_OK) {
-                rc = jsfs_commit(file_, 0);
-            }
-        }
-        if (rc != JSFS_OK) {
-            throw std::runtime_error("write failed: " + ErrText(rc));
-        }
-    }
-
-    void Refresh(uint64_t expected)
-    {
-        if (file_ == nullptr) {
-            throw std::runtime_error("file already closed");
-        }
-        const int32_t rc = jsfs_refresh(file_, expected);
-        if (rc != JSFS_OK) {
-            throw std::runtime_error("refresh failed: " + ErrText(rc));
-        }
+        return file_;
     }
 
     void Close()
@@ -157,32 +54,35 @@ public:
         if (file_ == nullptr) {
             return;
         }
-        const int32_t rc = jsfs_close(file_, 0);
+        jsfs_file_t* file = file_;
         file_ = nullptr;
-        if (rc != JSFS_OK) {
-            throw std::runtime_error("close failed: " + ErrText(rc));
-        }
+        Check(jsfs_close(file, 0), "close");
     }
 
 private:
     jsfs_file_t* file_ = nullptr;
 };
 
+py::buffer_info RequireBuffer(const py::handle& obj)
+{
+    if (py::isinstance<py::buffer>(obj)) {
+        return obj.cast<py::buffer>().request();
+    }
+    throw std::invalid_argument("segment local end must be a buffer object");
+}
+
 void Init(uint64_t fsid, const std::string& store_url)
 {
     jsfs_config_t cfg;
     std::memset(&cfg, 0, sizeof(cfg));
-    cfg.struct_size = sizeof(jsfs_config_t);
+    cfg.struct_size = sizeof(cfg);
     cfg.abi_version = JSFS_ABI_VERSION;
     cfg.fsid = fsid;
     if (store_url.size() >= sizeof(cfg.store_url)) {
         throw std::invalid_argument("store_url too long");
     }
     std::memcpy(cfg.store_url, store_url.data(), store_url.size());
-    const int32_t rc = jsfs_init(&cfg);
-    if (rc != JSFS_OK) {
-        throw std::runtime_error("init failed: " + ErrText(rc));
-    }
+    Check(jsfs_init(&cfg), "init");
 }
 
 void Uninit()
@@ -190,22 +90,93 @@ void Uninit()
     jsfs_uninit();
 }
 
-PyFile Open(const std::string& path, const std::string& mode)
+File* Open(const std::string& path, uint32_t flags)
 {
-    uint32_t flags = 0;
-    if (mode == "r") {
-        flags = JSFS_OPEN_READ;
-    } else if (mode == "rw") {
-        flags = JSFS_OPEN_READ | JSFS_OPEN_WRITE;
-    } else {
-        throw std::invalid_argument("mode must be 'r' or 'rw'");
-    }
     jsfs_file_t* file = nullptr;
-    const int32_t rc = jsfs_open(path.c_str(), flags, nullptr, &file);
-    if (rc != JSFS_OK) {
-        throw std::runtime_error("open failed: " + ErrText(rc) + " path=" + path);
+    Check(jsfs_open(path.c_str(), flags, nullptr, &file), "open");
+    return new File(file);
+}
+
+void Close(File* file)
+{
+    if (file == nullptr) {
+        throw std::invalid_argument("file is null");
     }
-    return PyFile(file);
+    file->Close();
+}
+
+void Submit(File* file, const py::list& segs, uint32_t addr_type)
+{
+    if (file == nullptr) {
+        throw std::invalid_argument("file is null");
+    }
+    if (addr_type != JSFS_ADDR_GVA && addr_type != JSFS_ADDR_HOST && addr_type != JSFS_ADDR_DEVICE) {
+        throw std::invalid_argument("invalid addr_type");
+    }
+    std::vector<jsfs_io_seg_t> out;
+    out.reserve(segs.size());
+    for (py::handle item : segs) {
+        const py::tuple t = item.cast<py::tuple>();
+        if (t.size() != 5) {
+            throw std::invalid_argument("segment tuple must be (file_offset, buffer, "
+                                        "buffer_offset, size, is_write)");
+        }
+        jsfs_io_seg_t seg{};
+        seg.file_offset = t[0].cast<uint64_t>();
+        const py::buffer_info info = RequireBuffer(t[1]);
+        seg.local_addr = reinterpret_cast<uint64_t>(info.ptr) + t[2].cast<uint64_t>();
+        seg.size = t[3].cast<uint64_t>();
+        seg.is_write = t[4].cast<uint32_t>();
+        out.push_back(seg);
+    }
+    jsfs_io_batch_t batch{};
+    batch.segs = out.data();
+    batch.count = static_cast<uint32_t>(out.size());
+    batch.addr_type = addr_type;
+    {
+        py::gil_scoped_release release;
+        Check(jsfs_submit(file->handle(), &batch, nullptr), "submit");
+    }
+}
+
+void PrepareWrite(File* file, uint64_t offset, uint64_t length)
+{
+    if (file == nullptr) {
+        throw std::invalid_argument("file is null");
+    }
+    py::gil_scoped_release release;
+    Check(jsfs_prepare_write(file->handle(), offset, length), "prepare_write");
+}
+
+void Commit(File* file)
+{
+    if (file == nullptr) {
+        throw std::invalid_argument("file is null");
+    }
+    py::gil_scoped_release release;
+    Check(jsfs_commit(file->handle(), 0), "commit");
+}
+
+void Refresh(File* file, uint64_t expected_layout)
+{
+    if (file == nullptr) {
+        throw std::invalid_argument("file is null");
+    }
+    py::gil_scoped_release release;
+    Check(jsfs_refresh(file->handle(), expected_layout), "refresh");
+}
+
+void RegisterBuffer(const py::buffer& buf, uint32_t addr_type)
+{
+    const py::buffer_info info = buf.request();
+    const uint64_t size = static_cast<uint64_t>(info.size) * static_cast<uint64_t>(info.itemsize);
+    Check(jsfs_register_buffer(info.ptr, size, addr_type), "register_buffer");
+}
+
+void UnregisterBuffer(const py::buffer& buf)
+{
+    const py::buffer_info info = buf.request();
+    Check(jsfs_unregister_buffer(info.ptr), "unregister_buffer");
 }
 
 }  // namespace
@@ -214,13 +185,23 @@ PYBIND11_MODULE(jsfs, m)
 {
     m.doc() = "JSFS SDK python binding";
 
+    m.attr("ADDR_GVA") = JSFS_ADDR_GVA;
+    m.attr("ADDR_HOST") = JSFS_ADDR_HOST;
+    m.attr("ADDR_DEVICE") = JSFS_ADDR_DEVICE;
+    m.attr("OPEN_READ") = JSFS_OPEN_READ;
+    m.attr("OPEN_WRITE") = JSFS_OPEN_WRITE;
+    m.attr("OPEN_STRICT") = JSFS_OPEN_STRICT;
+
     m.def("init", &Init, py::arg("fsid"), py::arg("store_url"));
     m.def("uninit", &Uninit);
-    m.def("open", &Open, py::arg("path"), py::arg("mode") = "r");
+    m.def("open", &Open, py::arg("path"), py::arg("flags"));
+    m.def("submit", &Submit, py::arg("file"), py::arg("segs"), py::arg("addr_type"));
+    m.def("prepare_write", &PrepareWrite, py::arg("file"), py::arg("offset"), py::arg("length"));
+    m.def("commit", &Commit, py::arg("file"));
+    m.def("refresh", &Refresh, py::arg("file"), py::arg("expected_layout") = 0);
+    m.def("close", &Close, py::arg("file"));
+    m.def("register_buffer", &RegisterBuffer, py::arg("buffer"), py::arg("addr_type"));
+    m.def("unregister_buffer", &UnregisterBuffer, py::arg("buffer"));
 
-    py::class_<PyFile>(m, "File")
-        .def("read", &PyFile::Read, py::arg("offset"), py::arg("size"))
-        .def("write", &PyFile::Write, py::arg("offset"), py::arg("data"))
-        .def("refresh", &PyFile::Refresh, py::arg("expected") = 0)
-        .def("close", &PyFile::Close);
+    py::class_<File>(m, "File").def("close", &File::Close);
 }

@@ -51,14 +51,7 @@ public:
     pool::PooldClient* poold() const;
     std::string InvalKey(uint64_t ino_value) const;
 
-    Status AllocDeviceBuffer(uint64_t size, uint64_t* dva);
-    bool DeviceBufferValid(uint64_t dva, uint64_t size) const;
-    Gva arena_base() const;
-    uint64_t arena_size() const;
-    uint64_t arena_used() const;
-
 private:
-    Status EnsureArena();
     Status BindControlStore();
     Status LoadRoot();
 
@@ -77,10 +70,6 @@ private:
     std::unique_ptr<control::StoreClient> control_store_;
     StreamMgr streams_;
     Gva root_gva_;
-    Gva arena_base_;
-    uint64_t arena_size_ = 0;
-    uint64_t arena_used_ = 0;
-    bool arena_failed_ = false;
 };
 
 }  // namespace jsfs::client

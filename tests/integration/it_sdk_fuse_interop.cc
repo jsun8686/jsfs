@@ -16,9 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "cabi_internal.h"
 #include "jsfs.h"
-#include "pool_backend.h"
 #include "pool_server.h"
 #include "store_service.h"
 
@@ -193,9 +191,6 @@ JSFS_TEST(sdk_fuse_interop)
     cfg.fsid = fsid;
     std::snprintf(cfg.store_url, sizeof(cfg.store_url), "%s", store_addr.c_str());
     JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_OK);
-    auto* session = jsfs::client::CabiSession();
-    JSFS_CHECK(session != nullptr);
-
     {
         const uint64_t kOffset = 4096;
         const uint64_t kLen = 3ull * 1024 * 1024 + 12345;
@@ -206,20 +201,19 @@ JSFS_TEST(sdk_fuse_interop)
         JSFS_CHECK_EQ(jsfs_open("/fuse.bin", JSFS_OPEN_READ, nullptr, &file), JSFS_OK);
 
         const uint64_t kRead = kOffset + kLen;
-        uint64_t dva = 0;
-        JSFS_CHECK(session->AllocDeviceBuffer(kRead, &dva).IsOk());
+        std::vector<uint8_t> buffer(static_cast<size_t>(kRead), 0);
+        JSFS_CHECK_EQ(jsfs_register_buffer(buffer.data(), kRead, JSFS_ADDR_HOST), JSFS_OK);
         jsfs_io_seg_t seg{};
         seg.file_offset = 0;
-        seg.local_dva = dva;
+        seg.local_addr = reinterpret_cast<uint64_t>(buffer.data());
         seg.size = kRead;
         jsfs_io_batch_t batch{};
         batch.segs = &seg;
         batch.count = 1;
+        batch.addr_type = JSFS_ADDR_HOST;
         JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
 
-        jsfs::pool::LocalView view;
-        JSFS_CHECK(session->backend()->GvaToLocalPtr(jsfs::Gva::From(dva), &view).IsOk());
-        const uint8_t* bytes = static_cast<const uint8_t*>(view.ptr);
+        const uint8_t* bytes = buffer.data();
         bool hole_zero = true;
         for (uint64_t i = 0; i < kOffset; ++i) {
             if (bytes[i] != 0) {
@@ -241,22 +235,20 @@ JSFS_TEST(sdk_fuse_interop)
                       JSFS_OK);
 
         const uint64_t kWrite = 1024 * 1024 + 777;
-        uint64_t dva = 0;
-        JSFS_CHECK(session->AllocDeviceBuffer(kWrite, &dva).IsOk());
-        jsfs::pool::LocalView view;
-        JSFS_CHECK(session->backend()->GvaToLocalPtr(jsfs::Gva::From(dva), &view).IsOk());
         const std::vector<uint8_t> pattern = Pattern(kWrite, 13);
-        std::memcpy(view.ptr, pattern.data(), pattern.size());
+        std::vector<uint8_t> buffer(pattern);
+        JSFS_CHECK_EQ(jsfs_register_buffer(buffer.data(), kWrite, JSFS_ADDR_HOST), JSFS_OK);
 
         JSFS_CHECK_EQ(jsfs_prepare_write(file, 0, kWrite), JSFS_OK);
         jsfs_io_seg_t seg{};
         seg.file_offset = 0;
-        seg.local_dva = dva;
+        seg.local_addr = reinterpret_cast<uint64_t>(buffer.data());
         seg.size = kWrite;
         seg.is_write = 1;
         jsfs_io_batch_t batch{};
         batch.segs = &seg;
         batch.count = 1;
+        batch.addr_type = JSFS_ADDR_HOST;
         JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
         JSFS_CHECK_EQ(jsfs_commit(file, 0), JSFS_OK);
         JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
@@ -280,24 +272,24 @@ JSFS_TEST(sdk_fuse_interop)
         jsfs_file_t* file = nullptr;
         JSFS_CHECK_EQ(jsfs_open("/fuse.bin", JSFS_OPEN_READ, nullptr, &file), JSFS_OK);
 
-        uint64_t dva = 0;
-        JSFS_CHECK(session->AllocDeviceBuffer(2ull * 1024 * 1024, &dva).IsOk());
+        std::vector<uint8_t> buffer(2ull * 1024 * 1024, 0);
+        JSFS_CHECK_EQ(jsfs_register_buffer(buffer.data(), buffer.size(), JSFS_ADDR_HOST),
+                      JSFS_OK);
         jsfs_io_seg_t seg{};
         seg.file_offset = kFirst;
-        seg.local_dva = dva;
+        seg.local_addr = reinterpret_cast<uint64_t>(buffer.data());
         seg.size = kExtra;
         jsfs_io_batch_t batch{};
         batch.segs = &seg;
         batch.count = 1;
+        batch.addr_type = JSFS_ADDR_HOST;
         JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
 
         JSFS_CHECK_EQ(jsfs_refresh(file, 1), JSFS_ESTALE);
         JSFS_CHECK_EQ(jsfs_refresh(file, 0), JSFS_OK);
         JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
 
-        jsfs::pool::LocalView view;
-        JSFS_CHECK(session->backend()->GvaToLocalPtr(jsfs::Gva::From(dva), &view).IsOk());
-        JSFS_CHECK(std::memcmp(view.ptr, extra.data(), extra.size()) == 0);
+        JSFS_CHECK(std::memcmp(buffer.data(), extra.data(), extra.size()) == 0);
         JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
     }
 

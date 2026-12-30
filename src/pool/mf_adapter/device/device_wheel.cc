@@ -539,93 +539,137 @@ Status DeviceWheel::ExecuteRound(const RoundSegment* segments, uint32_t count,
         return Status::Error(Code::Einval, "empty round");
     }
 
+    enum class EndKind { kArenaDev, kHostOwn, kHostPeer, kUserDev, kUserHost, kInvalid };
+
+    const uint64_t arena_base = impl_->arena.gva_base;
+    const uint64_t arena_end = arena_base + impl_->arena.size;
+    const uint64_t host_base = impl_->config.host_gva_base;
+
+    auto classify = [&](const RoundSegment& seg, bool is_src) -> EndKind {
+        const uint32_t type = is_src ? seg.src_type : seg.dst_type;
+        const uint64_t gva = is_src ? seg.src_gva : seg.dst_gva;
+        if (type == static_cast<uint32_t>(AddrType::kDevice)) {
+            return EndKind::kUserDev;
+        }
+        if (type == static_cast<uint32_t>(AddrType::kHost)) {
+            return EndKind::kUserHost;
+        }
+        if (impl_->arena.dev_ptr != nullptr && gva >= arena_base && gva < arena_end) {
+            return EndKind::kArenaDev;
+        }
+        if (gva >= host_base) {
+            const uint64_t rel = gva - host_base;
+            const uint64_t rank = rel / impl_->config.slot_size;
+            if (rank >= impl_->config.world) {
+                return EndKind::kInvalid;
+            }
+            return rank == impl_->config.rank ? EndKind::kHostOwn : EndKind::kHostPeer;
+        }
+        return EndKind::kInvalid;
+    };
+
+    auto is_dev = [](EndKind kind) {
+        return kind == EndKind::kArenaDev || kind == EndKind::kUserDev;
+    };
+    auto is_local_host = [](EndKind kind) {
+        return kind == EndKind::kHostOwn || kind == EndKind::kUserHost;
+    };
+
     std::vector<std::vector<TableEntry>> tables(impl_->config.world);
     std::vector<std::vector<uint32_t>> indices(impl_->config.world);
     for (uint32_t i = 0; i < count; ++i) {
         const RoundSegment& seg = segments[i];
-        void* local = nullptr;
-        const uint64_t arena_base = impl_->arena.gva_base;
-        const uint64_t arena_end = arena_base + impl_->arena.size;
-        const bool src_device = impl_->arena.dev_ptr != nullptr && seg.src_gva >= arena_base &&
-                                seg.src_gva < arena_end;
-        const bool dst_device = impl_->arena.dev_ptr != nullptr && seg.dst_gva >= arena_base &&
-                                seg.dst_gva < arena_end;
+        const EndKind src_kind = classify(seg, true);
+        const EndKind dst_kind = classify(seg, false);
+
+        if (src_kind == EndKind::kInvalid || dst_kind == EndKind::kInvalid) {
+            if (failed_index != nullptr) {
+                *failed_index = i;
+            }
+            return Status::Error(Code::Einval, "segment endpoint outside pool");
+        }
 
         if (seg.is_zero) {
-            Status s = ArenaPtr(Gva::From(seg.dst_gva), &local);
-            if (s.IsError()) {
+            if (is_dev(dst_kind)) {
+                if (impl_->libs.rt().aclrt_memset(seg.dst, static_cast<size_t>(seg.size), 0,
+                                                  static_cast<size_t>(seg.size)) != 0) {
+                    if (failed_index != nullptr) {
+                        *failed_index = i;
+                    }
+                    return Status::Error(Code::Eio, "arena memset failed");
+                }
+            } else if (is_local_host(dst_kind)) {
+                std::memset(seg.dst, 0, static_cast<size_t>(seg.size));
+            } else {
                 if (failed_index != nullptr) {
                     *failed_index = i;
                 }
-                return s;
-            }
-            if (impl_->libs.rt().aclrt_memset(local, static_cast<size_t>(seg.size), 0,
-                                              static_cast<size_t>(seg.size)) != 0) {
-                if (failed_index != nullptr) {
-                    *failed_index = i;
-                }
-                return Status::Error(Code::Eio, "arena memset failed");
+                return Status::Error(Code::Einval, "zero segment to peer host");
             }
             continue;
         }
-        if (src_device && dst_device) {
-            void* src = nullptr;
-            Status s = ArenaPtr(Gva::From(seg.src_gva), &src);
-            if (s.IsError()) {
-                if (failed_index != nullptr) {
-                    *failed_index = i;
-                }
-                return s;
-            }
-            s = ArenaPtr(Gva::From(seg.dst_gva), &local);
-            if (s.IsError()) {
-                if (failed_index != nullptr) {
-                    *failed_index = i;
-                }
-                return s;
-            }
-            if (impl_->libs.rt().aclrt_memcpy(local, static_cast<size_t>(seg.size), src,
+
+        if (is_dev(src_kind) && is_dev(dst_kind)) {
+            if (impl_->libs.rt().aclrt_memcpy(seg.dst, static_cast<size_t>(seg.size), seg.src,
                                               static_cast<size_t>(seg.size), 3) != 0) {
                 if (failed_index != nullptr) {
                     *failed_index = i;
                 }
-                return Status::Error(Code::Eio, "arena d2d memcpy failed");
+                return Status::Error(Code::Eio, "device d2d memcpy failed");
             }
             continue;
         }
-        if (!src_device && !dst_device) {
-            if (failed_index != nullptr) {
-                *failed_index = i;
-            }
-            return Status::Error(Code::Einval, "segment without arena side");
-        }
 
-        const uint64_t host_gva = src_device ? seg.dst_gva : seg.src_gva;
-        const uint64_t host_rel = host_gva - impl_->config.host_gva_base;
-        const uint64_t host_rank = host_rel / impl_->config.slot_size;
-        const uint64_t host_offset = host_rel % impl_->config.slot_size;
-        if (host_rank >= impl_->config.world) {
-            if (failed_index != nullptr) {
-                *failed_index = i;
-            }
-            return Status::Error(Code::Einval, "segment rank out of world");
-        }
+        if (is_dev(src_kind) || is_dev(dst_kind)) {
+            const bool src_is_dev = is_dev(src_kind);
+            const EndKind host_kind = src_is_dev ? dst_kind : src_kind;
+            void* dev_ptr = src_is_dev ? seg.src : seg.dst;
 
-        Status s = ArenaPtr(Gva::From(src_device ? seg.src_gva : seg.dst_gva), &local);
-        if (s.IsError()) {
-            if (failed_index != nullptr) {
-                *failed_index = i;
+            if (host_kind == EndKind::kHostPeer) {
+                const uint64_t host_gva = src_is_dev ? seg.dst_gva : seg.src_gva;
+                const uint64_t host_rel = host_gva - host_base;
+                const uint64_t host_rank = host_rel / impl_->config.slot_size;
+                const uint64_t host_offset = host_rel % impl_->config.slot_size;
+                const uint32_t channel_idx =
+                    impl_->peer_channel_idx[static_cast<uint32_t>(host_rank)];
+                if (channel_idx == kChannelIdxNone || channel_idx >= impl_->channel_count) {
+                    if (failed_index != nullptr) {
+                        *failed_index = i;
+                    }
+                    return Status::Error(Code::Enodev, "peer channel missing");
+                }
+                const Impl::Peer& peer = impl_->peers[static_cast<uint32_t>(host_rank)];
+                TableEntry entry;
+                std::memset(&entry, 0, sizeof(entry));
+                entry.len = seg.size;
+                entry.channel_idx = channel_idx;
+                if (src_is_dev) {
+                    entry.dst = peer.imported_base + host_offset;
+                    entry.src = reinterpret_cast<uint64_t>(dev_ptr);
+                    entry.dir = 0;
+                } else {
+                    entry.dst = reinterpret_cast<uint64_t>(dev_ptr);
+                    entry.src = peer.imported_base + host_offset;
+                    entry.dir = 1;
+                }
+                tables[static_cast<uint32_t>(host_rank)].push_back(entry);
+                indices[static_cast<uint32_t>(host_rank)].push_back(i);
+                continue;
             }
-            return s;
-        }
 
-        if (host_rank == impl_->config.rank) {
-            void* host_ptr = impl_->own_slot + host_offset;
-            if (impl_->libs.rt().aclrt_memcpy(src_device ? host_ptr : local,
+            void* host_ptr = nullptr;
+            if (host_kind == EndKind::kHostOwn) {
+                const uint64_t host_gva = src_is_dev ? seg.dst_gva : seg.src_gva;
+                const uint64_t host_offset = (host_gva - host_base) % impl_->config.slot_size;
+                host_ptr = impl_->own_slot + host_offset;
+            } else {
+                host_ptr = src_is_dev ? seg.dst : seg.src;
+            }
+            if (impl_->libs.rt().aclrt_memcpy(src_is_dev ? host_ptr : dev_ptr,
                                               static_cast<size_t>(seg.size),
-                                              src_device ? local : host_ptr,
+                                              src_is_dev ? dev_ptr : host_ptr,
                                               static_cast<size_t>(seg.size),
-                                              src_device ? 1 : 3) != 0) {
+                                              src_is_dev ? 1 : 3) != 0) {
                 if (failed_index != nullptr) {
                     *failed_index = i;
                 }
@@ -634,29 +678,13 @@ Status DeviceWheel::ExecuteRound(const RoundSegment* segments, uint32_t count,
             continue;
         }
 
-        const uint32_t channel_idx = impl_->peer_channel_idx[static_cast<uint32_t>(host_rank)];
-        if (channel_idx == kChannelIdxNone || channel_idx >= impl_->channel_count) {
+        if (src_kind == EndKind::kHostPeer || dst_kind == EndKind::kHostPeer) {
             if (failed_index != nullptr) {
                 *failed_index = i;
             }
-            return Status::Error(Code::Enodev, "peer channel missing");
+            return Status::Error(Code::Einval, "peer host paired with host endpoint");
         }
-        const Impl::Peer& peer = impl_->peers[static_cast<uint32_t>(host_rank)];
-        TableEntry entry;
-        std::memset(&entry, 0, sizeof(entry));
-        entry.len = seg.size;
-        entry.channel_idx = channel_idx;
-        if (src_device) {
-            entry.dst = peer.imported_base + host_offset;
-            entry.src = reinterpret_cast<uint64_t>(local);
-            entry.dir = 0;
-        } else {
-            entry.dst = reinterpret_cast<uint64_t>(local);
-            entry.src = peer.imported_base + host_offset;
-            entry.dir = 1;
-        }
-        tables[host_rank].push_back(entry);
-        indices[host_rank].push_back(i);
+        std::memcpy(seg.dst, seg.src, static_cast<size_t>(seg.size));
     }
 
     std::vector<TableEntry> entries;

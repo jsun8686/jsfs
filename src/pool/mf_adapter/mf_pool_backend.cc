@@ -124,6 +124,33 @@ struct MfPoolBackend::Impl {
     };
     std::unordered_map<uint64_t, FpEntry> fingerprints;
 
+    struct UserBuffer {
+        uint64_t size = 0;
+        AddrType type = AddrType::kHost;
+    };
+    std::unordered_map<uint64_t, UserBuffer> user_buffers;
+
+    Status ResolveSegPtr(uint64_t addr, uint32_t type, uint64_t size, void** out)
+    {
+        if (type == static_cast<uint32_t>(AddrType::kGva)) {
+            Endpoint ep;
+            Status s = Decode(Gva::From(addr), &ep);
+            if (s.IsError()) {
+                return s;
+            }
+            return ResolvePtr(ep, size, addr, out);
+        }
+        if (type != static_cast<uint32_t>(AddrType::kHost) &&
+            type != static_cast<uint32_t>(AddrType::kDevice)) {
+            return Status::Error(Code::Einval, "unknown segment address type");
+        }
+        if (user_buffers.count(addr) == 0) {
+            return Status::Error(Code::Einval, "segment address not registered");
+        }
+        *out = reinterpret_cast<void*>(addr);
+        return Status::Ok();
+    }
+
     char* StatusPage() noexcept
     {
         return static_cast<char*>(map) + kStatusBase +
@@ -563,10 +590,12 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
     const uint64_t hash = FnvMix(0xcbf29ce484222325ull, batch.sources, batch.batch_size);
     const uint64_t hash2 = FnvMix(hash, batch.destinations, batch.batch_size);
     const uint64_t hash3 = FnvMix(hash2, batch.data_sizes, batch.batch_size);
+    const uint64_t hash_t = ((hash3 ^ batch.src_type) * 0x100000001B3ull ^ batch.dst_type) *
+                            0x100000001B3ull;
 
     std::vector<RoundSegment> plan;
     bool from_cache = false;
-    auto it = impl_->fingerprints.find(hash3);
+    auto it = impl_->fingerprints.find(hash_t);
     const uint64_t pool_sequence = GetU64(impl_->map, 40);
     if (it != impl_->fingerprints.end() && it->second.pool_sequence == pool_sequence) {
         plan = it->second.plan;
@@ -585,15 +614,12 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
             plan[i].seg_index = i;
             plan[i].src_gva = batch.sources[i];
             plan[i].dst_gva = batch.destinations[i];
+            plan[i].src_type = batch.src_type;
+            plan[i].dst_type = batch.dst_type;
             if (batch.sources[i] == 0) {
                 plan[i].is_zero = true;
-                Impl::Endpoint dst_ep;
-                Status s = impl_->Decode(Gva::From(batch.destinations[i]), &dst_ep);
-                if (s.IsError()) {
-                    return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
-                                                        s.message());
-                }
-                s = impl_->ResolvePtr(dst_ep, size, plan[i].dst_gva, &plan[i].dst);
+                Status s = impl_->ResolveSegPtr(batch.destinations[i], batch.dst_type, size,
+                                                &plan[i].dst);
                 if (s.IsError()) {
                     return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
                                                         s.message());
@@ -601,37 +627,26 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
                 continue;
             }
             plan[i].is_zero = false;
-            Impl::Endpoint src_ep;
-            Impl::Endpoint dst_ep;
-            Status s = impl_->Decode(Gva::From(batch.sources[i]), &src_ep);
+            Status s = impl_->ResolveSegPtr(batch.sources[i], batch.src_type, size,
+                                            &plan[i].src);
             if (s.IsError()) {
                 return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
                                                     s.message());
             }
-            s = impl_->Decode(Gva::From(batch.destinations[i]), &dst_ep);
-            if (s.IsError()) {
-                return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
-                                                    s.message());
-            }
-            s = impl_->ResolvePtr(src_ep, size, plan[i].src_gva, &plan[i].src);
-            if (s.IsError()) {
-                return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
-                                                    s.message());
-            }
-            s = impl_->ResolvePtr(dst_ep, size, plan[i].dst_gva, &plan[i].dst);
+            s = impl_->ResolveSegPtr(batch.destinations[i], batch.dst_type, size, &plan[i].dst);
             if (s.IsError()) {
                 return Status::Error(s.code(), "segment " + std::to_string(i) + ": " +
                                                     s.message());
             }
         }
-        impl_->fingerprints.erase(hash3);
+        impl_->fingerprints.erase(hash_t);
         if (impl_->fingerprints.size() >= kFingerprintCacheLimit) {
             impl_->fingerprints.clear();
         }
         Impl::FpEntry entry;
         entry.plan = plan;
         entry.pool_sequence = pool_sequence;
-        impl_->fingerprints.emplace(hash3, std::move(entry));
+        impl_->fingerprints.emplace(hash_t, std::move(entry));
     }
 
     impl_->counters.batches += 1;
@@ -680,6 +695,41 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
     return batch_status;
 }
 
+Status MfPoolBackend::RegisterBuffer(void* ptr, uint64_t size, AddrType type)
+{
+    if (ptr == nullptr || size == 0) {
+        return Status::Error(Code::Einval, "invalid buffer");
+    }
+    if (type != AddrType::kHost && type != AddrType::kDevice) {
+        return Status::Error(Code::Einval, "invalid buffer type");
+    }
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    if (!impl_->joined) {
+        return Status::Error(Code::Einval, "not joined");
+    }
+    const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+    if (impl_->user_buffers.count(addr) != 0) {
+        return Status::Error(Code::Ebusy, "buffer already registered");
+    }
+    Impl::UserBuffer entry;
+    entry.size = size;
+    entry.type = type;
+    impl_->user_buffers.emplace(addr, entry);
+    return Status::Ok();
+}
+
+Status MfPoolBackend::UnregisterBuffer(void* ptr)
+{
+    if (ptr == nullptr) {
+        return Status::Error(Code::Einval, "invalid buffer");
+    }
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    if (impl_->user_buffers.erase(reinterpret_cast<uint64_t>(ptr)) == 0) {
+        return Status::Error(Code::Enoent, "buffer not registered");
+    }
+    return Status::Ok();
+}
+
 Status MfPoolBackend::Wait()
 {
     if (!impl_->joined) {
@@ -706,6 +756,7 @@ Status MfPoolBackend::Shutdown()
         impl_->wheel.reset();
     }
     impl_->executor.reset();
+    impl_->user_buffers.clear();
     if (impl_->map != nullptr) {
         ::munmap(impl_->map, impl_->map_size);
     }

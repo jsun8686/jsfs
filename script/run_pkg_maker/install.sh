@@ -155,6 +155,9 @@ install_to_path() {
     cp -r "${script_dir}/../include" "${install_dir}/"
     cp -r "${script_dir}/../deploy" "${install_dir}/"
     cp -r "${script_dir}/../script" "${install_dir}/"
+    if [ -d "${script_dir}/../docs" ]; then
+        cp -r "${script_dir}/../docs" "${install_dir}/"
+    fi
     if [ -d "${script_dir}/../wheel" ]; then
         cp -r "${script_dir}/../wheel" "${install_dir}/"
     fi

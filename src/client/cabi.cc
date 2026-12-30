@@ -2,6 +2,7 @@
 #include "cabi_internal.h"
 #include "jsfs.h"
 #include "npu_io.h"
+#include "pool_backend.h"
 #include "session.h"
 
 #include <cstdint>
@@ -134,8 +135,8 @@ extern "C" int32_t jsfs_submit(jsfs_file_t* file, const jsfs_io_batch_t* batch, 
     if (batch == nullptr) {
         return JSFS_EINVAL;
     }
-    const jsfs::Status s =
-        jsfs::client::SubmitBatch(file->impl.get(), batch->segs, batch->count, stream);
+    const jsfs::Status s = jsfs::client::SubmitBatch(file->impl.get(), batch->segs, batch->count,
+                                                     batch->addr_type, stream);
     return MapStatus(s);
 }
 
@@ -165,6 +166,38 @@ extern "C" int32_t jsfs_refresh(jsfs_file_t* file, uint64_t expected_layout)
     }
     bool changed = false;
     const jsfs::Status s = file->impl->Refresh(expected_layout, &changed);
+    return MapStatus(s);
+}
+
+extern "C" int32_t jsfs_register_buffer(void* ptr, uint64_t size, uint32_t addr_type)
+{
+    if (ptr == nullptr || size == 0) {
+        return JSFS_EINVAL;
+    }
+    if (addr_type != JSFS_ADDR_HOST && addr_type != JSFS_ADDR_DEVICE) {
+        return JSFS_EINVAL;
+    }
+    std::lock_guard<std::mutex> guard(g_mutex);
+    if (g_session == nullptr) {
+        return JSFS_EINVAL;
+    }
+    const jsfs::pool::AddrType type = addr_type == JSFS_ADDR_HOST
+                                          ? jsfs::pool::AddrType::kHost
+                                          : jsfs::pool::AddrType::kDevice;
+    const jsfs::Status s = g_session->backend()->RegisterBuffer(ptr, size, type);
+    return MapStatus(s);
+}
+
+extern "C" int32_t jsfs_unregister_buffer(void* ptr)
+{
+    if (ptr == nullptr) {
+        return JSFS_EINVAL;
+    }
+    std::lock_guard<std::mutex> guard(g_mutex);
+    if (g_session == nullptr) {
+        return JSFS_EINVAL;
+    }
+    const jsfs::Status s = g_session->backend()->UnregisterBuffer(ptr);
     return MapStatus(s);
 }
 

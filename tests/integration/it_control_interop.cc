@@ -254,21 +254,19 @@ JSFS_TEST(control_interop_bootstrap_and_inval)
                       JSFS_OK);
 
         const std::vector<uint8_t> second = Pattern(kLen, 77);
-        uint64_t dva = 0;
-        JSFS_CHECK(session->AllocDeviceBuffer(kLen, &dva).IsOk());
-        jsfs::pool::LocalView view;
-        JSFS_CHECK(session->backend()->GvaToLocalPtr(jsfs::Gva::From(dva), &view).IsOk());
-        std::memcpy(view.ptr, second.data(), second.size());
+        std::vector<uint8_t> buffer(second);
+        JSFS_CHECK_EQ(jsfs_register_buffer(buffer.data(), kLen, JSFS_ADDR_HOST), JSFS_OK);
 
         JSFS_CHECK_EQ(jsfs_prepare_write(file, 0, kLen), JSFS_OK);
         jsfs_io_seg_t seg{};
         seg.file_offset = 0;
-        seg.local_dva = dva;
+        seg.local_addr = reinterpret_cast<uint64_t>(buffer.data());
         seg.size = kLen;
         seg.is_write = 1;
         jsfs_io_batch_t batch{};
         batch.segs = &seg;
         batch.count = 1;
+        batch.addr_type = JSFS_ADDR_HOST;
         JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
         JSFS_CHECK_EQ(jsfs_commit(file, 0), JSFS_OK);
 

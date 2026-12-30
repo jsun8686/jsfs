@@ -413,25 +413,22 @@ JSFS_TEST(cabi_read_flow)
     jsfs_file_t* file = nullptr;
     JSFS_CHECK_EQ(jsfs_open("/big.bin", JSFS_OPEN_READ, nullptr, &file), JSFS_OK);
 
-    auto* session = jsfs::client::CabiSession();
-    JSFS_CHECK(session != nullptr);
     const uint64_t kRead = kOffset + kLen;
-    uint64_t dva = 0;
-    JSFS_CHECK(session->AllocDeviceBuffer(kRead, &dva).IsOk());
+    std::vector<uint8_t> buffer(static_cast<size_t>(kRead), 0);
+    JSFS_CHECK_EQ(jsfs_register_buffer(buffer.data(), kRead, JSFS_ADDR_HOST), JSFS_OK);
 
     jsfs_io_seg_t seg{};
     seg.file_offset = 0;
-    seg.local_dva = dva;
+    seg.local_addr = reinterpret_cast<uint64_t>(buffer.data());
     seg.size = kRead;
     seg.is_write = 0;
     jsfs_io_batch_t batch{};
     batch.segs = &seg;
     batch.count = 1;
+    batch.addr_type = JSFS_ADDR_HOST;
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
 
-    jsfs::pool::LocalView view;
-    JSFS_CHECK(session->backend()->GvaToLocalPtr(Gva::From(dva), &view).IsOk());
-    const uint8_t* bytes = static_cast<const uint8_t*>(view.ptr);
+    const uint8_t* bytes = buffer.data();
     bool hole_zero = true;
     for (uint64_t i = 0; i < kOffset; ++i) {
         if (bytes[i] != 0) {
@@ -443,18 +440,18 @@ JSFS_TEST(cabi_read_flow)
 
     jsfs_io_seg_t bad{};
     bad.file_offset = kRead;
-    bad.local_dva = dva;
+    bad.local_addr = reinterpret_cast<uint64_t>(buffer.data());
     bad.size = 16;
     bad.is_write = 0;
     batch.segs = &bad;
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_EINVAL);
 
     bad.file_offset = 0;
-    bad.local_dva = dva + session->arena_size() + 4096;
+    bad.local_addr = 0;
     bad.size = 16;
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_EINVAL);
 
-    bad.local_dva = dva + 4096;
+    bad.local_addr = reinterpret_cast<uint64_t>(buffer.data());
     bad.size = 0;
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_EINVAL);
 
@@ -480,23 +477,23 @@ JSFS_TEST(cabi_write_flow)
                   JSFS_OK);
 
     auto* session = jsfs::client::CabiSession();
+    JSFS_CHECK(session != nullptr);
     const uint64_t kWindow = 2ull * 1024 * 1024;
     const uint64_t kWrite = 300000;
-    uint64_t dva = 0;
-    JSFS_CHECK(session->AllocDeviceBuffer(kWindow, &dva).IsOk());
-    jsfs::pool::LocalView view;
-    JSFS_CHECK(session->backend()->GvaToLocalPtr(Gva::From(dva), &view).IsOk());
     const std::vector<uint8_t> pattern = Pattern(kWrite, 11);
-    std::memcpy(view.ptr, pattern.data(), pattern.size());
+    std::vector<uint8_t> buffer(static_cast<size_t>(kWindow), 0);
+    std::memcpy(buffer.data(), pattern.data(), pattern.size());
+    JSFS_CHECK_EQ(jsfs_register_buffer(buffer.data(), kWindow, JSFS_ADDR_HOST), JSFS_OK);
 
     jsfs_io_seg_t seg{};
     seg.file_offset = 0;
-    seg.local_dva = dva;
+    seg.local_addr = reinterpret_cast<uint64_t>(buffer.data());
     seg.size = kWrite;
     seg.is_write = 1;
     jsfs_io_batch_t batch{};
     batch.segs = &seg;
     batch.count = 1;
+    batch.addr_type = JSFS_ADDR_HOST;
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_EPERM_WRITE);
 
     JSFS_CHECK_EQ(jsfs_prepare_write(file, 0, kWindow), JSFS_OK);
@@ -557,35 +554,59 @@ JSFS_TEST(cabi_refresh_stale)
     jsfs_file_t* file = nullptr;
     JSFS_CHECK_EQ(jsfs_open("/grow.bin", JSFS_OPEN_READ, nullptr, &file), JSFS_OK);
 
-    auto* session = jsfs::client::CabiSession();
-    uint64_t dva = 0;
-    JSFS_CHECK(session->AllocDeviceBuffer(k2M, &dva).IsOk());
+    const uint64_t kExtra = 50000;
+    std::vector<uint8_t> buffer(static_cast<size_t>(k2M), 0);
+    JSFS_CHECK_EQ(jsfs_register_buffer(buffer.data(), k2M, JSFS_ADDR_HOST), JSFS_OK);
 
     jsfs_io_seg_t seg{};
     seg.file_offset = 0;
-    seg.local_dva = dva;
+    seg.local_addr = reinterpret_cast<uint64_t>(buffer.data());
     seg.size = kLen;
     jsfs_io_batch_t batch{};
     batch.segs = &seg;
     batch.count = 1;
+    batch.addr_type = JSFS_ADDR_HOST;
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
 
-    const std::vector<uint8_t> extra = Pattern(50000, 9);
-    JSFS_CHECK(fixture.AppendFile(ino, kLen + 50000, extra.data(), extra.size()));
+    const std::vector<uint8_t> extra = Pattern(kExtra, 9);
+    JSFS_CHECK(fixture.AppendFile(ino, kLen + kExtra, extra.data(), extra.size()));
 
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
     JSFS_CHECK_EQ(jsfs_refresh(file, 1), JSFS_ESTALE);
     JSFS_CHECK_EQ(jsfs_refresh(file, 0), JSFS_OK);
 
     seg.file_offset = kLen;
-    seg.size = 50000;
+    seg.size = kExtra;
     JSFS_CHECK_EQ(jsfs_submit(file, &batch, nullptr), JSFS_OK);
-    jsfs::pool::LocalView view;
-    JSFS_CHECK(session->backend()->GvaToLocalPtr(Gva::From(dva), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, extra.data(), extra.size()) == 0);
+    JSFS_CHECK(std::memcmp(buffer.data(), extra.data(), extra.size()) == 0);
 
     JSFS_CHECK_EQ(jsfs_close(file, 0), JSFS_OK);
     jsfs_uninit();
+    fixture.Cleanup();
+}
+
+JSFS_TEST(cabi_register_api)
+{
+    const uint64_t fsid = NextFsid();
+    Fixture fixture(fsid);
+    JSFS_CHECK(fixture.Ok());
+
+    jsfs_config_t cfg;
+    MakeConfig(&cfg, fsid, fixture.store_addr);
+    JSFS_CHECK_EQ(jsfs_init(&cfg), JSFS_OK);
+
+    uint8_t small[64] = {};
+    JSFS_CHECK_EQ(jsfs_register_buffer(nullptr, sizeof(small), JSFS_ADDR_HOST), JSFS_EINVAL);
+    JSFS_CHECK_EQ(jsfs_register_buffer(small, 0, JSFS_ADDR_HOST), JSFS_EINVAL);
+    JSFS_CHECK_EQ(jsfs_register_buffer(small, sizeof(small), JSFS_ADDR_GVA), JSFS_EINVAL);
+    JSFS_CHECK_EQ(jsfs_register_buffer(small, sizeof(small), 99), JSFS_EINVAL);
+    JSFS_CHECK_EQ(jsfs_register_buffer(small, sizeof(small), JSFS_ADDR_HOST), JSFS_OK);
+    JSFS_CHECK_EQ(jsfs_register_buffer(small, sizeof(small), JSFS_ADDR_DEVICE), JSFS_ENODEV);
+    JSFS_CHECK_EQ(jsfs_unregister_buffer(nullptr), JSFS_EINVAL);
+
+    jsfs_uninit();
+    JSFS_CHECK_EQ(jsfs_register_buffer(small, sizeof(small), JSFS_ADDR_HOST), JSFS_EINVAL);
+
     fixture.Cleanup();
 }
 

@@ -19,6 +19,8 @@ public:
     Status Copy(Gva src, Gva dst, uint64_t size, uint32_t flags) override;
     Status BatchCopy(const HostBatchDesc& batch) override;
     Status DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream) override;
+    Status RegisterBuffer(void* ptr, uint64_t size, AddrType type) override;
+    Status UnregisterBuffer(void* ptr) override;
     Status Wait() override;
     Status Shutdown() override;
 
@@ -31,6 +33,7 @@ private:
 
     Status Decode(Gva gva, Endpoint* out) const;
     Status CopyRaw(uint64_t src, uint64_t dst, uint64_t size);
+    Status ResolveEnd(uint64_t addr, uint32_t type, uint64_t size, void** out);
     uint64_t SlotSize(const Endpoint& ep) const noexcept;
     uint64_t FileOffset(const Endpoint& ep) const noexcept;
 

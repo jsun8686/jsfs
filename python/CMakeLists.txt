@@ -17,12 +17,6 @@ endif()
 
 pybind11_add_module(jsfs jsfs_module.cc)
 target_include_directories(jsfs PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/client/include
-  ${CMAKE_SOURCE_DIR}/src/common/include
-  ${CMAKE_SOURCE_DIR}/src/pool/include
-  ${CMAKE_SOURCE_DIR}/src/pool/mf_adapter
-  ${CMAKE_SOURCE_DIR}/src/pool/mf_adapter/device
-  ${CMAKE_SOURCE_DIR}/src/control/include
   ${CMAKE_SOURCE_DIR}/include
 )
 target_link_libraries(jsfs PRIVATE jsfs_client)

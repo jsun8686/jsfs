@@ -12,6 +12,12 @@ class PooldClient;
 
 enum class Media { HOST, DEVICE };
 
+enum class AddrType : uint32_t {
+    kGva = 0,
+    kHost = 1,
+    kDevice = 2,
+};
+
 struct GvaInfo {
     Gva gva;
     uint32_t owner_rank = 0;
@@ -39,6 +45,8 @@ struct DeviceBatchDesc {
     const uint64_t* destinations = nullptr;
     const uint64_t* data_sizes = nullptr;
     uint32_t batch_size = 0;
+    uint32_t src_type = static_cast<uint32_t>(AddrType::kGva);
+    uint32_t dst_type = static_cast<uint32_t>(AddrType::kGva);
 };
 
 struct HostBatchDesc {
@@ -59,6 +67,8 @@ public:
     virtual Status Copy(Gva src, Gva dst, uint64_t size, uint32_t flags) = 0;
     virtual Status BatchCopy(const HostBatchDesc& batch) = 0;
     virtual Status DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream) = 0;
+    virtual Status RegisterBuffer(void* ptr, uint64_t size, AddrType type) = 0;
+    virtual Status UnregisterBuffer(void* ptr) = 0;
     virtual Status Wait() = 0;
     virtual Status Shutdown() = 0;
 };

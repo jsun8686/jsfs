@@ -1,6 +1,6 @@
 # JSFS
 
-GVA 统一编址共享内存文件系统。设计文档：`docs/design_jsfs.md`。
+GVA 统一编址共享内存文件系统。设计文档：`docs/design_jsfs.md`；用户使用指南：`docs/user_guide.md`（随 .run 包分发）。
 
 ## 构建与测试（WSL2）
 
@@ -12,11 +12,12 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 - `JSFS_WITH_MF=ON` + `ASCEND_HOME_PATH`（含 asccomm 头）：编译 AIV kernel fatbin 并激活 `JSFS_MF_CANN` 实体路径（单 endpoint + `make_multi_channel_handle` 共享 Jetty 多通道，链接 libascendcl）；mf 设备轮为真机数据面唯一执行形态（无 host memcpy 回退）
 - 设备轮 host 代码零 CANN 依赖编译（dlsym 回退通道路径）；运行时 env：`JSFS_DEVICE_ID`（NPU 物理卡号，mf 必填）、`JSFS_MF_FATBIN`（必填）、`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`/`JSFS_EID_CONF`/`JSFS_MF_BLOCKDIM`/`JSFS_MF_LINK_TIMEOUT_MS`（详见设计文档 §4.2.3）
 - 池服务 `jsfs_poold`（独立进程，默认端口 7789）：POOL_CREATE/JOIN/RENEW/LEAVE/ALLOC/INFO；rank = 槽租约（join 自动/指定 + renew ttl/3 保活 + sweep 回收），空间集中分配（GVA 公式编址）；与 jsfs_store（7788，锁/记录/失效/成员）正交
+- 用户内存模型：递交段本端地址 = 用户注册内存的实际指针（jsfs_register_buffer 显式 HOST/DEVICE）或池 GVA（jsfs_io_batch_t.addr_type 批级类型，零值=GVA 兼容）；地址翻译在后端内部（v1 host 段编译期；v2 真机 kernel SIMT 翻译，接口不变）；SDK 无 alloc/map 接口、无池内 arena
 - `posix_shm_adapter` 池文件 `jsfs_shm_<fsid>`；`JSFS_RANK`/`JSFS_DATA_DIR`/`JSFS_BACKEND`/`JSFS_MF_DEVICE` 已删，发现唯一入口 = `store_url` → `pool:<fsid>` 记录 4 段 `data_dir|super_a|backend|poold_addr`
-- 分布式锁不对外暴露：`jsfs.h` 8 函数；daemon 元数据写路径内部经 LEASE+fencing 加 EX 锁（锁 Release 先删 lease 再收续租线程，renew 线程分片 sleep 可中断）
+- 分布式锁不对外暴露：`jsfs.h` 10 函数；daemon 元数据写路径内部经 LEASE+fencing 加 EX 锁（锁 Release 先删 lease 再收续租线程，renew 线程分片 sleep 可中断）
 - 失效链路统一走 store watch（无 daemon 互联）：SDK commit / daemon 写完成（Invalidator 异步队列去抖合并）发布 `inval:<fsid>:<ino>`
 - `JSFS_EID_CONF` 兼容平文本（每行 32 hex、按 rank 序）与 hccl_rootinfo.json
-- Python 绑定：`JSFS_WITH_PYTHON=ON`（默认，需 python3-dev + pybind11，WSL：`apt install python3-pip python3-pybind11`），产出 `build/python/jsfs*.so`；wheel：`cd python && JSFS_BUILD=<abs build> python3 -m pip wheel . -w dist --no-build-isolation`；`jsfs.init(fsid, store_url)`（rank 经 poold join 自动分配）
+- Python 绑定：`JSFS_WITH_PYTHON=ON`（默认，需 python3-dev + pybind11，WSL：`apt install python3-pip python3-pybind11`），产出 `build/python/jsfs*.so`；wheel：`cd python && JSFS_BUILD=<abs build> python3 -m pip wheel . -w dist --no-build-isolation`；模块为 C ABI 原语 1:1 薄封装（init/open/submit/prepare_write/commit/refresh/close + register_buffer/unregister_buffer，无组合糖，递交零拷贝）；`jsfs.init(fsid, store_url)`（rank 经 poold join 自动分配）
 - 性能基线：`jsfs_bench --fsid <id> --store host:port --suite copy,meta|fuse [--mount dir] [--rounds N] [--csv file]`
 - 安装分发：`cmake --install build`（默认前缀重定向到源内 `output/`）；`bash script/build_and_pack.sh` 一键构建+归集+wheel+自解压包（`output/jsfs-<ver>_<os>_<arch>.run`，装至 `/usr/local/jsfs/<version>` + `latest` + `set_env.sh`）
 - 部署件：`deploy/jsfs-mount.sh|--fsid|--mount|--store`、`jsfs-umount.sh`、`jsfs-status.sh`、`cluster/teardown.sh`（含 poold）、systemd 三单元（`deploy/systemd/`：store/poold/daemon@，EnvironmentFile `/etc/jsfs/*.env`）；`deploy/cluster/bootstrap.sh` 拉起 store+poold+mkfs；自验 `bash deploy/deploy_selftest.sh`
@@ -26,7 +27,7 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 ## 结构
 
 ```
-include/jsfs.h          唯一对外 C 头（8 函数 + 错误码；无锁 API）
+include/jsfs.h          唯一对外 C 头（10 函数 + 错误码；无锁 API）
 src/common              Gva/Status/layout_codec/log
 src/pool                pool_backend.h/pool_registry.h（内部适配接口）
   ├ posix_shm_adapter   /dev/shm 池（WSL 全链路默认；Allocate 转发 poold）
@@ -39,7 +40,7 @@ src/client              SDK：cabi/fs_client/session/plan_builder/npu_io/stream_
 python/                 pybind11 模块 + setup.py（wheel）
 script/                 版本生命周期：build_and_pack.sh + run_pkg_maker/（.run 自解压安装包含 jsfs_poold，pkg_selftest.sh 打包自测）
 deploy/                 运行生命周期：cluster/{bootstrap,teardown} + mount/umount/status + deploy_selftest.sh + systemd 三单元
-examples/               py_training.py（python SDK 示例）
+examples/               c_example.c（C SDK 示例）+ py_training.py（Python SDK 示例）
 tools/                  mkfs + jsfs_bench + mf_rank_probe（真机双 rank 递交探针）
 tests/support/          jsfs_test.h/pool_env.h（in-process PoolHost）/meta_fixture.h
 tests/unit              单测（池语义经 in-process PoolServer）

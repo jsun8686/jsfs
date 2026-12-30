@@ -42,6 +42,8 @@ struct RoundSegment {
     uint32_t seg_index = 0;
     uint64_t src_gva = 0;
     uint64_t dst_gva = 0;
+    uint32_t src_type = static_cast<uint32_t>(AddrType::kGva);
+    uint32_t dst_type = static_cast<uint32_t>(AddrType::kGva);
     bool is_zero = false;
 };
 
@@ -63,6 +65,8 @@ public:
     Status Copy(Gva src, Gva dst, uint64_t size, uint32_t flags) override;
     Status BatchCopy(const HostBatchDesc& batch) override;
     Status DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream) override;
+    Status RegisterBuffer(void* ptr, uint64_t size, AddrType type) override;
+    Status UnregisterBuffer(void* ptr) override;
     Status Wait() override;
     Status Shutdown() override;
 

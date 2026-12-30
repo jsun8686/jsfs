@@ -7,14 +7,6 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.environ.get("JSFS_BUILD", os.path.abspath(os.path.join(ROOT, "..", "build")))
 
 INCLUDES = [
-    os.path.join(ROOT, "..", "src", "client", "include"),
-    os.path.join(ROOT, "..", "src", "common", "include"),
-    os.path.join(ROOT, "..", "src", "meta", "include"),
-    os.path.join(ROOT, "..", "src", "pool", "include"),
-    os.path.join(ROOT, "..", "src", "pool", "mf_adapter"),
-    os.path.join(ROOT, "..", "src", "pool", "mf_adapter", "device"),
-    os.path.join(ROOT, "..", "src", "pool", "pool_service", "include"),
-    os.path.join(ROOT, "..", "src", "control", "include"),
     os.path.join(ROOT, "..", "include"),
 ]
 

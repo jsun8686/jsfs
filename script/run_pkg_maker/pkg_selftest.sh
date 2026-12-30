@@ -51,6 +51,11 @@ if [ ! -x "${INSTALL_ROOT}/jsfs/latest/deploy/jsfs-mount.sh" ]; then
     rm -rf "${INSTALL_ROOT}"
     exit 1
 fi
+if [ ! -f "${INSTALL_ROOT}/jsfs/latest/docs/user_guide.md" ]; then
+    echo "pkg selftest: user guide missing after install" >&2
+    rm -rf "${INSTALL_ROOT}"
+    exit 1
+fi
 
 bash "${INSTALL_ROOT}/jsfs/latest/uninstall.sh" >/dev/null
 

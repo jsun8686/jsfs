@@ -1,12 +1,13 @@
 [Unit]
 Description=JSFS FUSE daemon for %i
-After=network.target jsfs-store.service
+After=network.target jsfs-store.service jsfs-poold.service
 Requires=jsfs-store.service
+Wants=jsfs-poold.service
 
 [Service]
 Type=simple
 EnvironmentFile=/etc/jsfs/daemon-%i.env
-ExecStart=/bin/sh -c 'exec /usr/local/jsfs/latest/bin/jsfs_daemon --mount ${JSFS_MOUNT} --fsid %i --rank ${JSFS_RANK} --world ${JSFS_WORLD} --data-dir ${JSFS_DATA_DIR} --hbm ${JSFS_HBM} --dram ${JSFS_DRAM} --store ${JSFS_STORE}'
+ExecStart=/bin/sh -c 'exec /usr/local/jsfs/latest/bin/jsfs_daemon --mount ${JSFS_MOUNT} --fsid %i --store ${JSFS_STORE}'
 ExecStop=/bin/kill -TERM $MAINPID
 Restart=on-failure
 RestartSec=2

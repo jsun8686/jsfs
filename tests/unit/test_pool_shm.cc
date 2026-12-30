@@ -279,4 +279,69 @@ JSFS_TEST(batch_and_device_copy)
     backend1->Shutdown();
 }
 
+JSFS_TEST(user_host_segment)
+{
+    auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
+    const uint64_t fsid = NextFsid();
+    PoolHost host;
+    JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 4 * k2M));
+    JSFS_CHECK(backend->Join(host.Config(fsid, host.first())).IsOk());
+
+    std::vector<uint8_t> src(4096);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+    }
+    using jsfs::pool::AddrType;
+    JSFS_CHECK_EQ(backend->RegisterBuffer(nullptr, 4096, AddrType::kHost).code(), Code::Einval);
+    JSFS_CHECK_EQ(backend->RegisterBuffer(src.data(), 0, AddrType::kHost).code(), Code::Einval);
+    JSFS_CHECK_EQ(backend->RegisterBuffer(src.data(), 4096, AddrType::kDevice).code(),
+                  Code::Enodev);
+    JSFS_CHECK(backend->RegisterBuffer(src.data(), 4096, AddrType::kHost).IsOk());
+    JSFS_CHECK(backend->UnregisterBuffer(src.data()).IsOk());
+    JSFS_CHECK(backend->RegisterBuffer(src.data(), 4096, AddrType::kHost).IsOk());
+
+    GvaInfo dev;
+    JSFS_CHECK(backend->Allocate(2 * k2M, Media::DEVICE, &dev).IsOk());
+
+    DeviceBatchDesc batch;
+    const uint64_t sources[1] = {reinterpret_cast<uint64_t>(src.data())};
+    const uint64_t destinations[1] = {dev.gva.Value()};
+    const uint64_t sizes[1] = {4096};
+    batch.sources = sources;
+    batch.destinations = destinations;
+    batch.data_sizes = sizes;
+    batch.batch_size = 1;
+    batch.src_type = static_cast<uint32_t>(AddrType::kHost);
+    batch.dst_type = static_cast<uint32_t>(AddrType::kGva);
+    JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
+
+    DeviceBatchDesc bad;
+    bad.sources = sources;
+    bad.destinations = destinations;
+    bad.data_sizes = sizes;
+    bad.batch_size = 1;
+    bad.src_type = static_cast<uint32_t>(AddrType::kDevice);
+    bad.dst_type = static_cast<uint32_t>(AddrType::kGva);
+    JSFS_CHECK_EQ(backend->DeviceBatchCopy(bad, nullptr).code(), Code::Enodev);
+
+    LocalView view;
+    JSFS_CHECK(backend->GvaToLocalPtr(dev.gva, &view).IsOk());
+    JSFS_CHECK(std::memcmp(view.ptr, src.data(), src.size()) == 0);
+
+    std::vector<uint8_t> expect(src.begin() + 16, src.begin() + 16 + 256);
+    std::vector<uint8_t> out(256, 0);
+    const uint64_t reverse_dst[1] = {reinterpret_cast<uint64_t>(out.data())};
+    const uint64_t reverse_src[1] = {dev.gva.Value() + 16};
+    const uint64_t rsize[1] = {256};
+    batch.sources = reverse_src;
+    batch.destinations = reverse_dst;
+    batch.data_sizes = rsize;
+    batch.src_type = static_cast<uint32_t>(AddrType::kGva);
+    batch.dst_type = static_cast<uint32_t>(AddrType::kHost);
+    JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
+    JSFS_CHECK(out == expect);
+
+    backend->Shutdown();
+}
+
 JSFS_TEST_MAIN()

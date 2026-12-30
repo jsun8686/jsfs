@@ -29,6 +29,10 @@ extern "C" {
 #define JSFS_OPEN_WRITE 0x2u
 #define JSFS_OPEN_STRICT 0x4u
 
+#define JSFS_ADDR_GVA 0x0u
+#define JSFS_ADDR_HOST 0x1u
+#define JSFS_ADDR_DEVICE 0x2u
+
 typedef uint64_t jsfs_ino_t;
 typedef struct jsfs_file jsfs_file_t;
 
@@ -51,7 +55,7 @@ typedef struct {
 
 typedef struct {
     uint64_t file_offset;
-    uint64_t local_dva;
+    uint64_t local_addr;
     uint64_t size;
     uint32_t is_write;
     uint32_t flags;
@@ -60,6 +64,7 @@ typedef struct {
 typedef struct {
     const jsfs_io_seg_t* segs;
     uint32_t count;
+    uint32_t addr_type;
     uint32_t flags;
 } jsfs_io_batch_t;
 
@@ -72,6 +77,8 @@ int32_t jsfs_submit(jsfs_file_t* file, const jsfs_io_batch_t* batch, void* strea
 int32_t jsfs_prepare_write(jsfs_file_t* file, uint64_t offset, uint64_t length);
 int32_t jsfs_commit(jsfs_file_t* file, uint32_t flags);
 int32_t jsfs_refresh(jsfs_file_t* file, uint64_t expected_layout);
+int32_t jsfs_register_buffer(void* ptr, uint64_t size, uint32_t addr_type);
+int32_t jsfs_unregister_buffer(void* ptr);
 
 #ifdef __cplusplus
 }

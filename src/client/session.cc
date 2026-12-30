@@ -13,7 +13,6 @@ namespace jsfs::client {
 
 namespace {
 
-constexpr uint64_t kArenaBytes = 64ull * 1024 * 1024;
 constexpr uint32_t kPoolLeaseTtlMs = 30000;
 
 bool ParseRecord(const std::string& record, std::string* data_dir, uint64_t* super_a,
@@ -242,66 +241,6 @@ std::string Session::InvalKey(uint64_t ino_value) const
                   static_cast<unsigned long long>(config_.fsid),
                   static_cast<unsigned long long>(ino_value));
     return key;
-}
-
-Status Session::EnsureArena()
-{
-    if (arena_size_ != 0) {
-        return Status::Ok();
-    }
-    if (arena_failed_) {
-        return Status::Error(Code::Enospc, "device arena exhausted");
-    }
-    pool::GvaInfo info;
-    Status s = backend_->Allocate(kArenaBytes, pool::Media::DEVICE, &info);
-    if (s.IsError()) {
-        arena_failed_ = true;
-        return Status::Error(Code::Enodev, "device arena unavailable: " + s.message());
-    }
-    arena_base_ = info.gva;
-    arena_size_ = info.size;
-    arena_used_ = 0;
-    return Status::Ok();
-}
-
-Status Session::AllocDeviceBuffer(uint64_t size, uint64_t* dva)
-{
-    if (dva == nullptr || size == 0) {
-        return Status::Error(Code::Einval, "invalid args");
-    }
-    Status s = EnsureArena();
-    if (s.IsError()) {
-        return s;
-    }
-    if (arena_used_ + size > arena_size_) {
-        return Status::Error(Code::Enospc, "device arena exhausted");
-    }
-    *dva = arena_base_.Value() + arena_used_;
-    arena_used_ += size;
-    return Status::Ok();
-}
-
-bool Session::DeviceBufferValid(uint64_t dva, uint64_t size) const
-{
-    if (arena_size_ == 0) {
-        return false;
-    }
-    return dva >= arena_base_.Value() && dva + size <= arena_base_.Value() + arena_used_;
-}
-
-Gva Session::arena_base() const
-{
-    return arena_base_;
-}
-
-uint64_t Session::arena_size() const
-{
-    return arena_size_;
-}
-
-uint64_t Session::arena_used() const
-{
-    return arena_used_;
 }
 
 }  // namespace jsfs::client

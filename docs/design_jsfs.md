@@ -194,7 +194,7 @@ graph TB
 jsfs/
 ├── docs/design_jsfs.md                    # 本设计文档
 ├── include/
-│   └── jsfs.h                             # 唯一对外 C 头：版本/错误码/8 函数/全部类型（无锁 API）
+│   └── jsfs.h                             # 唯一对外 C 头：版本/错误码/10 函数/全部类型（无锁 API）
 ├── python/                                # 训练推理入口（独立 wheel）
 │   ├── jsfs_module.cc                     # pybind11 绑定 C ABI（host 轮读写）
 │   ├── setup.py                           # pip wheel 打包（JSFS_BUILD 指向静态库）
@@ -235,7 +235,7 @@ jsfs/
 │   ├── integration/                       # 多进程互操作 + run_mf_pool_it.sh（真机门控）
 │   └── support/                           # jsfs_test.h pool_env.h meta_fixture.h
 ├── examples/                              # 只准 #include <jsfs.h> 或 import jsfs
-│   └── py_training.py
+│   ├── c_example.c  py_training.py
 ├── CMakeLists.txt                         # JSFS_WITH_MF / JSFS_BUILD_TESTS / JSFS_WITH_PYTHON
 └── cmake/                                 # FindLibFuse3.cmake CANN.cmake
 ```
@@ -255,7 +255,7 @@ control ┘                               └─────> pool_service（jsf
 
 | ID | 决策 | 内容与理由 |
 | --- | --- | --- |
-| D1 | 对外面收敛 | C 单头（`jsfs.h`，8 函数，无锁 API）+ Python wheel；host 应用走 FUSE 内核路径，不使用 SDK；SDK 只服务 NPU 进程 |
+| D1 | 对外面收敛 | C 单头（`jsfs.h`，10 函数，无锁 API：8 原语 + 用户内存 register/unregister，无 alloc/map，地址翻译不对外）+ Python 薄封装（C 原语 1:1，无组合糖）；host 应用走 FUSE 内核路径，不使用 SDK；SDK 只服务 NPU 进程 |
 | D2 | 元数据权威 | 池内 MetaBlock 即权威；无 MDS、无 journal；更新=直接写池内块 |
 | D3 | 缓存模式 | 分层验证：本地块逐次 probe；远端块 TTL-first + 可选后台 probe；控制操作永远重验证；strict 模式逐次 probe |
 | D4 | 单池 | 固定 pool id；`create(maxDramSize, maxHbmSize)` 双窗；回避底座多池搁置问题 |
@@ -414,10 +414,14 @@ ExtentRecord 共 64B（0x00–0x3F 纯字段），无每记录 CRC——记录�
 
 ### 4.2 接口设计
 
-#### 4.2.1 对外 C API（include/jsfs.h，唯一公开面，8 函数）
+#### 4.2.1 对外 C API（include/jsfs.h，唯一公开面，10 函数）
 
 ```c
 #define JSFS_ABI_VERSION 1
+
+#define JSFS_ADDR_GVA 0x0u
+#define JSFS_ADDR_HOST 0x1u
+#define JSFS_ADDR_DEVICE 0x2u
 
 typedef uint64_t jsfs_ino_t;
 typedef struct jsfs_file jsfs_file_t;
@@ -441,7 +445,7 @@ typedef struct {
 
 typedef struct {
     uint64_t file_offset;
-    uint64_t local_dva;
+    uint64_t local_addr;
     uint64_t size;
     uint32_t is_write;
     uint32_t flags;
@@ -450,6 +454,7 @@ typedef struct {
 typedef struct {
     const jsfs_io_seg_t *segs;
     uint32_t count;
+    uint32_t addr_type;
     uint32_t flags;
 } jsfs_io_batch_t;
 
@@ -462,9 +467,13 @@ int32_t jsfs_submit(jsfs_file_t *file, const jsfs_io_batch_t *batch, void *strea
 int32_t jsfs_prepare_write(jsfs_file_t *file, uint64_t offset, uint64_t length);
 int32_t jsfs_commit(jsfs_file_t *file, uint32_t flags);
 int32_t jsfs_refresh(jsfs_file_t *file, uint64_t expected_layout);
+int32_t jsfs_register_buffer(void *ptr, uint64_t size, uint32_t addr_type);
+int32_t jsfs_unregister_buffer(void *ptr);
 ```
 
 `stream` 一律为 `void*`，公开头零 CANN 依赖。`jsfs_ino_t` 即 MetaBlock GVA，同时是 FUSE nodeid（0/1 保留）。
+
+**用户内存模型**：递交段的本端地址（`local_addr`）由 `jsfs_io_batch_t.addr_type` 批级解释——`JSFS_ADDR_GVA`（0，零值兼容：池编址，SDK/引擎内部翻译）或用户经 `jsfs_register_buffer` 注册的内存实际指针（`JSFS_ADDR_HOST`：进程 DRAM；`JSFS_ADDR_DEVICE`：NPU HBM）。递交时用户直接填注册内存的指针数值（不签发代理 GVA，对齐底座 memfabric 注册语义：登记后 IO 传原始地址）。段的远端端点（文件数据 extent）恒为 GVA，由 SDK 编译期生成，用户无感。用户内存仅作本端源（写）/目的（读）。
 
 **结构字段说明**：
 
@@ -478,10 +487,10 @@ int32_t jsfs_refresh(jsfs_file_t *file, uint64_t expected_layout);
 | jsfs_config_t | store_url | 控制面 bootstrap 地址；必填（空串 EINVAL） |
 | jsfs_config_t | fsid | 文件系统实例标识 |
 | jsfs_open_options_t | struct_size / abi_version / flags | 会话级选项，预留扩展 |
-| jsfs_io_seg_t | file_offset / local_dva / size | 文件逻辑偏移、用户 HBM buffer 地址、本段字节数；local_dva 为池 device 带 GVA——mock 形态由 SDK 内部 arena（`jsfs_init` 分配 64MiB）提供，真机形态为用户 HBM 段注册后获得的 GVA |
+| jsfs_io_seg_t | file_offset / local_addr / size | 文件逻辑偏移、本端缓冲地址（按批级 addr_type 解释）、本段字节数 |
 | jsfs_io_seg_t | is_write | 0 读 / 1 写；写段必须落在已 prepare 窗口 |
 | jsfs_io_seg_t | flags | 段级属性（预留） |
-| jsfs_io_batch_t | segs / count / flags | host 段数组、段数、批量属性（预留）；库内映射为底座四组数组递交 |
+| jsfs_io_batch_t | segs / count / addr_type / flags | 段数组、段数、本端地址类型（批级，整批同类）、批量属性（预留） |
 
 **函数语义**：
 
@@ -494,6 +503,8 @@ int32_t jsfs_refresh(jsfs_file_t *file, uint64_t expected_layout);
 | jsfs_prepare_write | 写阶段①：分配 extent、写 extent 表、layout_version++ |
 | jsfs_commit | 写阶段②：valid 合并、size/mtime 发布；返回 0 才表示本写事务完成 |
 | jsfs_refresh | 布局失效后废弃旧计划并重新编译 |
+| jsfs_register_buffer | 注册用户内存（addr_type 显式声明 HOST/DEVICE）：mf 后端做 MR/映射注册使递交路径可达；posix_shm 后端仅登记校验。递交时填该指针本身 |
+| jsfs_unregister_buffer | 注销注册（引用归零后递交拒绝） |
 
 分布式锁不对外暴露：目录/文件的创建删除等元数据互斥由 jsfs_daemon 内部经控制面完成（见 §4.3.4），SDK 数据面保持零控制面。
 
@@ -513,21 +524,27 @@ int32_t jsfs_refresh(jsfs_file_t *file, uint64_t expected_layout);
 | JSFS_EBUSY | 会话冲突 | 退避后重试 |
 | JSFS_ENOSYS | 预留 | 调用方降级处理 |
 
-#### 4.2.2 Python API（python/jsfs，与 C ABI 一一对应）
+#### 4.2.2 Python API（python/jsfs，C ABI 原语的 1:1 薄封装，无组合糖）
 
 ```python
 import jsfs
+import numpy as np
 
-jsfs.init(fsid=0x1234ABCD, store_url="127.0.0.1:7788", rank=1)
-f = jsfs.open("/data.bin", "rw")
-f.write(offset, payload)
-data = f.read(offset, size)
-f.refresh(expected_layout)
-f.close()
+jsfs.init(fsid=0x1234ABCD, store_url="127.0.0.1:7788")
+buf = np.empty(size, dtype=np.uint8)
+jsfs.register_buffer(buf, jsfs.ADDR_HOST)
+
+f = jsfs.open("/data.bin", jsfs.OPEN_READ | jsfs.OPEN_WRITE)
+jsfs.prepare_write(f, offset, length)
+jsfs.submit(f, [(offset, buf, 0, length, 1)], jsfs.ADDR_HOST)
+jsfs.commit(f)
+data_seg = jsfs.submit(f, [(offset, buf, 0, length, 0)], jsfs.ADDR_HOST)
+jsfs.close(f)
+jsfs.unregister_buffer(buf)
 jsfs.uninit()
 ```
 
-绑定层（`python/jsfs_module.cc`，pybind11）只做参数转换与错误码→RuntimeError 映射；`write` 内部串联 prepare→submit→commit；GIL 在递交期间释放。wheel 经 `python/setup.py` 打包（`JSFS_BUILD` 指向构建静态库，`pip wheel` 产出）。
+绑定层（`python/jsfs_module.cc`，pybind11）只做参数转换与错误码→RuntimeError 映射：模块级函数镜像 C 原语；`register_buffer` 消费 Python buffer 协议（numpy/bytes/bytearray，取 `ptr/size` 转发）；`submit` 段为 `(file_offset, buffer, 缓冲内偏移, size, is_write)` 元组列表，转换时以 `buf.ptr + 偏移` 填段表——递交路径零数据拷贝；`open` 返回轻量 opaque 句柄。GIL 在递交期间释放。wheel 经 `python/setup.py` 打包（`JSFS_BUILD` 指向构建库，`pip wheel` 产出，仅依赖 `libjsfs_client` 与 `jsfs.h`）。类文件易用接口（read/write 糖）为后续迭代项，不进 v1。
 
 #### 4.2.3 模块内部适配接口（src/*/include，仓库内可见，不安装）
 
@@ -535,6 +552,7 @@ jsfs.uninit()
 
 ```cpp
 enum class Media { HOST, DEVICE };
+enum class AddrType : uint32_t { kGva = 0, kHost = 1, kDevice = 2 };
 struct GvaInfo   { Gva gva; uint32_t owner_rank; uint64_t size; };
 struct LocalView { void* ptr; uint32_t rank; };
 struct DeviceBatchDesc {
@@ -542,6 +560,8 @@ struct DeviceBatchDesc {
     const uint64_t *destinations;
     const uint64_t *data_sizes;
     uint32_t        batch_size;
+    uint32_t        src_type;
+    uint32_t        dst_type;
 };
 struct HostBatchDesc {
     const uint64_t *src;
@@ -559,12 +579,19 @@ public:
     virtual Status Copy(Gva src, Gva dst, uint64_t size, uint32_t flags) = 0;
     virtual Status BatchCopy(const HostBatchDesc&) = 0;
     virtual Status DeviceBatchCopy(const DeviceBatchDesc&, void* stream) = 0;
+    virtual Status RegisterBuffer(void* ptr, uint64_t size, AddrType type) = 0;
+    virtual Status UnregisterBuffer(void* ptr) = 0;
     virtual Status Wait() = 0;
     virtual Status Shutdown() = 0;
 };
 ```
 
-`DeviceBatchDesc` 四组数组整体递交，传输方向由后端按段地址自动判定，读写段允许混合，单批超限由引擎分轮递交。`LocalView` 仅本地槽返回有效指针，远端槽返回失败。
+`DeviceBatchDesc` 为四组数组整体递交 + **批级地址类型**（`src_type`/`dst_type`，整批同类；`kGva`=池编址由后端翻译，`kHost`/`kDevice`=用户注册内存的实际指针直接使用）；传输方向由后端按段地址自动判定，读写段允许混合，单批超限由引擎分轮递交。`LocalView` 仅本地槽返回有效指针，远端槽返回失败。`RegisterBuffer/UnregisterBuffer` 对应用户内存注册：mf 后端做 MR/映射注册，posix_shm 后端仅登记校验。`HostBatchDesc` 维持 GVA-only（host 批量路径不做类型扩展）。
+
+**地址翻译分层**（递交段表统一形态：地址数值 + 批级类型，两种翻译位置消费同一形态，接口零差异）：
+
+- v1（当前实现）：翻译在后端 host 段编译期——GVA 经算术即定位（Decode/ResolvePtr，零查表），用户指针段跳过翻译直接使用；
+- v2（真机迭代）：翻译移入 AIV kernel——GVA→实际地址映射表常驻 GM（HBM 元窗口），kernel 内 SIMT 并行翻译后提交 WQE/memcpy，host 递交热路径缩至数组指针与两个类型标量；切换封闭于 mf_adapter/DeviceWheel 内部，接口、段表递交形态、SDK 与用例零改动。
 
 **`pool/include/pool_registry.h`**：`CreatePoolBackend(std::string_view name)`，按池记录 backend 字段创建 adapter（"posix_shm" / "mf"）。
 
@@ -585,7 +612,7 @@ public:
 - **分轮发布**：按固定轮大小（1024 段/轮）分轮执行，批量段数无上界；
 - **界护**：在途段数上限（4096）准入门控，超限返回 EAGAIN，`Wait` drain 后放行；
 - **状态页**：池内 per-rank 4KiB 页，记录最近 32 张批量工单（段完成/失败计数、轮次、错误段定位、完成时间戳），submit 与完成解耦，SDK 轮询查询；
-- **指纹短路**：段表指纹（源/目的/尺寸哈希）+ 池代次绑定（Allocate 递增代次使指纹失效），重复递交跳过校验与映射重建；
+- **指纹短路**：段表指纹（源/目的/尺寸哈希 + 批级 src/dst 类型）+ 池代次绑定（Allocate 递增代次使指纹失效），重复递交跳过校验与映射重建；
 - **执行器**：DeviceWheel（AIV kernel 单边递交）为唯一执行形态；posix_shm 后端以循环 memcpy 模拟，语义与状态页协议同构，测试用例集同构。
 
 **后端部署形态**：

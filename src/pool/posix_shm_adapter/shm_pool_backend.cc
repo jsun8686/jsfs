@@ -245,6 +245,30 @@ Status ShmPoolBackend::BatchCopy(const HostBatchDesc& batch)
     return Status::Ok();
 }
 
+Status ShmPoolBackend::ResolveEnd(uint64_t addr, uint32_t type, uint64_t size, void** out)
+{
+    if (type == static_cast<uint32_t>(AddrType::kHost)) {
+        if (addr == 0) {
+            return Status::Error(Code::Einval, "null host address");
+        }
+        *out = reinterpret_cast<void*>(addr);
+        return Status::Ok();
+    }
+    if (type == static_cast<uint32_t>(AddrType::kDevice)) {
+        return Status::Error(Code::Enodev, "device address not supported on posix_shm backend");
+    }
+    Endpoint ep;
+    Status s = Decode(Gva::From(addr), &ep);
+    if (s.IsError()) {
+        return s;
+    }
+    if (size == 0 || ep.offset + size > SlotSize(ep)) {
+        return Status::Error(Code::Einval, "range out of slot bounds");
+    }
+    *out = static_cast<char*>(map_) + FileOffset(ep);
+    return Status::Ok();
+}
+
 Status ShmPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream)
 {
     (void)stream;
@@ -256,11 +280,36 @@ Status ShmPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* strea
         return Status::Error(Code::Einval, "invalid device batch desc");
     }
     for (uint32_t i = 0; i < batch.batch_size; ++i) {
-        Status s = CopyRaw(batch.sources[i], batch.destinations[i], batch.data_sizes[i]);
+        const void* sp = nullptr;
+        void* dp = nullptr;
+        Status s = ResolveEnd(batch.sources[i], batch.src_type, batch.data_sizes[i],
+                               const_cast<void**>(&sp));
         if (s.IsError()) {
             return s;
         }
+        s = ResolveEnd(batch.destinations[i], batch.dst_type, batch.data_sizes[i], &dp);
+        if (s.IsError()) {
+            return s;
+        }
+        std::memcpy(dp, sp, static_cast<size_t>(batch.data_sizes[i]));
     }
+    return Status::Ok();
+}
+
+Status ShmPoolBackend::RegisterBuffer(void* ptr, uint64_t size, AddrType type)
+{
+    if (ptr == nullptr || size == 0) {
+        return Status::Error(Code::Einval, "invalid buffer");
+    }
+    if (type == AddrType::kDevice) {
+        return Status::Error(Code::Enodev, "device buffer not supported on posix_shm backend");
+    }
+    return Status::Ok();
+}
+
+Status ShmPoolBackend::UnregisterBuffer(void* ptr)
+{
+    (void)ptr;
     return Status::Ok();
 }
 
