@@ -16,6 +16,8 @@
 namespace {
 
 constexpr uint64_t k2M = 2ull * 1024 * 1024;
+constexpr uint64_t kDram = 64ull * 1024 * 1024;
+constexpr uint64_t kHbm = 32ull * 1024 * 1024;
 constexpr uint64_t kHostGvaBase = 0x280000000000ull;
 constexpr uint32_t kSegs = 8;
 constexpr uint64_t kSegSize = 256ull * 1024;
@@ -64,10 +66,11 @@ int main(int argc, char** argv)
         }
     }
 
-    if (fsid == 0 || poold_addr.empty() || (phase != "submit" && phase != "verify")) {
+    if (fsid == 0 || poold_addr.empty() ||
+        (phase != "create" && phase != "submit" && phase != "verify")) {
         std::fprintf(stderr,
                      "usage: mf_rank_probe --fsid <id> --rank N --peer-rank N "
-                     "--poold host:port --phase submit|verify\n");
+                     "--poold host:port --phase create|submit|verify\n");
         return 2;
     }
 
@@ -83,6 +86,16 @@ int main(int argc, char** argv)
     if (s.IsError()) {
         std::fprintf(stderr, "mf_rank_probe: poold connect failed: %s\n", s.message().c_str());
         return 1;
+    }
+    if (phase == "create") {
+        s = poold.Create(fsid, 2, kDram, kHbm);
+        if (s.IsError() && s.code() != jsfs::Code::Eexists) {
+            std::fprintf(stderr, "mf_rank_probe: pool create failed: %s\n", s.message().c_str());
+            return 1;
+        }
+        std::printf("mf_rank_probe: pool created fsid=%llu world=2\n",
+                    static_cast<unsigned long long>(fsid));
+        return 0;
     }
     s = poold.Join(fsid, rank, 60000);
     if (s.IsError()) {

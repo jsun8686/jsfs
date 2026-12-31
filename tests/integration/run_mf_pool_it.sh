@@ -4,10 +4,10 @@ set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 BIN_DIR=${JSFS_BIN_DIR:-""}
 if [ -z "${BIN_DIR}" ]; then
-    if [ -x "${SCRIPT_DIR}/../build/tools/mf_rank_probe" ]; then
-        BIN_DIR="${SCRIPT_DIR}/../build"
+    if [ -x "${SCRIPT_DIR}/../../build/tools/mf_rank_probe" ]; then
+        BIN_DIR="${SCRIPT_DIR}/../../build"
     else
-        BIN_DIR="${SCRIPT_DIR}/../../../output"
+        BIN_DIR="${SCRIPT_DIR}/../../output"
     fi
 fi
 PROBE_BIN="${BIN_DIR}/tools/mf_rank_probe"
@@ -26,9 +26,43 @@ if [ -z "${JSFS_MF_FATBIN:-}" ] || [ -z "${JSFS_DEVICE_ID:-}" ]; then
     echo "run_mf_pool_it: JSFS_MF_FATBIN and JSFS_DEVICE_ID required" >&2
     exit 77
 fi
+if [ ! -f "${JSFS_MF_FATBIN}" ]; then
+    echo "run_mf_pool_it: JSFS_MF_FATBIN file not found: ${JSFS_MF_FATBIN}" >&2
+    exit 77
+fi
+case "${JSFS_DEVICE_ID}" in
+    ''|*[!0-9]*)
+        echo "run_mf_pool_it: JSFS_DEVICE_ID must be numeric" >&2
+        exit 77
+        ;;
+esac
 
 FSID=${1:-0x6D66726B}
-POOLD_PORT=${JSFS_POOLD_PORT:-7789}
+
+pick_port() {
+    local port=$(( 17800 + RANDOM % 2000 ))
+    while (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; do
+        exec 3>&- 3<&-
+        port=$(( 17800 + RANDOM % 2000 ))
+    done
+    echo "${port}"
+}
+
+wait_port() {
+    local port=$1
+    local i=0
+    while [ $i -lt 100 ]; do
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+            exec 3>&- 3<&-
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.05
+    done
+    return 1
+}
+
+POOLD_PORT=${JSFS_POOLD_PORT:-$(pick_port)}
 
 "${POOLD_BIN}" --host 127.0.0.1 --port "${POOLD_PORT}" >/dev/null 2>&1 &
 POOLD_PID=$!
@@ -37,17 +71,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-i=0
-while [ $i -lt 100 ]; do
-    if (exec 3<>/dev/tcp/127.0.0.1/"${POOLD_PORT}") 2>/dev/null; then
-        exec 3>&- 3<&-
-        break
-    fi
-    i=$((i + 1))
-    sleep 0.05
-done
-if [ $i -ge 100 ]; then
+if ! wait_port "${POOLD_PORT}"; then
     echo "run_mf_pool_it: poold not reachable at 127.0.0.1:${POOLD_PORT}" >&2
+    exit 1
+fi
+
+"${PROBE_BIN}" --fsid "${FSID}" --poold "127.0.0.1:${POOLD_PORT}" --phase create
+CREATE_RC=$?
+if [ "${CREATE_RC}" -ne 0 ]; then
+    echo "run_mf_pool_it: FAIL create_rc=${CREATE_RC}" >&2
     exit 1
 fi
 
