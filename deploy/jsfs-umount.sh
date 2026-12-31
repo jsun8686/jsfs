@@ -5,6 +5,11 @@ FSDI=""
 MOUNT=""
 PID_DIR=${JSFS_PID_DIR:-/tmp}
 
+jsfs_alive() {
+    [ -n "$1" ] && [ -d "/proc/$1" ] && \
+    [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != "Z" ]
+}
+
 show_help() {
     echo "Usage: $0 --fsid <id> | --mount <dir>"
 }
@@ -50,14 +55,14 @@ kill "${PID}" 2>/dev/null || true
 
 i=0
 while [ $i -lt 100 ]; do
-    if ! kill -0 "${PID}" 2>/dev/null; then
+    if ! jsfs_alive "${PID}"; then
         break
     fi
     i=$((i + 1))
     sleep 0.1
 done
 
-if kill -0 "${PID}" 2>/dev/null; then
+if jsfs_alive "${PID}"; then
     kill -9 "${PID}" 2>/dev/null || true
 fi
 

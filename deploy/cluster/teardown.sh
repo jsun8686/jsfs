@@ -5,6 +5,23 @@ DATA_DIR=${JSFS_DATA_DIR:-/dev/shm}
 PID_DIR=${JSFS_PID_DIR:-/tmp}
 PURGE=0
 
+jsfs_alive() {
+    [ -n "$1" ] && [ -d "/proc/$1" ] && \
+    [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != "Z" ]
+}
+
+alive_pids() {
+    local pattern=$1
+    local out=""
+    local pid
+    for pid in $(pgrep -f "${pattern}" 2>/dev/null || true); do
+        if jsfs_alive "${pid}"; then
+            out="${out} ${pid}"
+        fi
+    done
+    echo "${out}"
+}
+
 show_help() {
     echo "Usage: $0 [--data-dir path] [--purge]"
 }
@@ -18,13 +35,13 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-DAEMON_PIDS=$(pgrep -f "jsfs_daemon" 2>/dev/null || true)
+DAEMON_PIDS=$(alive_pids "jsfs_daemon")
 if [ -n "${DAEMON_PIDS}" ]; then
     for PID in ${DAEMON_PIDS}; do
         kill "${PID}" 2>/dev/null || true
     done
     i=0
-    while [ $i -lt 100 ] && [ -n "$(pgrep -f jsfs_daemon)" ]; do
+    while [ $i -lt 100 ] && [ -n "$(alive_pids jsfs_daemon)" ]; do
         i=$((i + 1))
         sleep 0.1
     done
@@ -36,27 +53,33 @@ fi
 
 rm -f "${PID_DIR}"/jsfs_daemon_*.pid 2>/dev/null || true
 
-STORE_PID=$(pgrep -f "jsfs_store" | head -1 || true)
+STORE_PID=$(alive_pids "jsfs_store" | awk '{print $1}')
 if [ -n "${STORE_PID}" ]; then
     kill "${STORE_PID}" 2>/dev/null || true
     i=0
-    while [ $i -lt 100 ] && kill -0 "${STORE_PID}" 2>/dev/null; do
+    while [ $i -lt 100 ] && jsfs_alive "${STORE_PID}"; do
         i=$((i + 1))
         sleep 0.1
     done
+    if jsfs_alive "${STORE_PID}"; then
+        kill -9 "${STORE_PID}" 2>/dev/null || true
+    fi
     echo "teardown: store stopped"
 else
     echo "teardown: store not running"
 fi
 
-POOLD_PID=$(pgrep -f "jsfs_poold" | head -1 || true)
+POOLD_PID=$(alive_pids "jsfs_poold" | awk '{print $1}')
 if [ -n "${POOLD_PID}" ]; then
     kill "${POOLD_PID}" 2>/dev/null || true
     i=0
-    while [ $i -lt 100 ] && kill -0 "${POOLD_PID}" 2>/dev/null; do
+    while [ $i -lt 100 ] && jsfs_alive "${POOLD_PID}"; do
         i=$((i + 1))
         sleep 0.1
     done
+    if jsfs_alive "${POOLD_PID}"; then
+        kill -9 "${POOLD_PID}" 2>/dev/null || true
+    fi
     echo "teardown: poold stopped"
 else
     echo "teardown: poold not running"
