@@ -31,9 +31,9 @@ std::string WriteTemp(const char* name, const std::string& content)
 
 const char* kRootInfo =
     "{\"cluster\": {\"device\": ["
-    "{\"device_id\": 0, \"addr_type\": [\"EID\"], \"addr\": \"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"},"
-    "{\"device_id\": 1, \"addr_type\": [\"EID\"], \"addr\": \"ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100\"},"
-    "{\"device_id\": 7, \"addr_type\": [\"EID\"], \"addr\": \"0102030405060708090a0b0c0d0e0f100102030405060708090a0b0c0d0e0f10\"}"
+    "{\"device_id\": 0, \"addr_type\": [\"EID\"], \"addr\": \"00112233445566778899aabbccddeeff\"},"
+    "{\"device_id\": 1, \"addr_type\": [\"EID\"], \"addr\": \"ffeeddccbbaa99887766554433221100\"},"
+    "{\"device_id\": 7, \"addr_type\": [\"EID\"], \"addr\": \"0102030405060708090a0b0c0d0e0f10\"}"
     "]}}";
 
 }  // namespace
@@ -44,7 +44,7 @@ JSFS_TEST(FindEidByDeviceMatch)
     std::vector<uint8_t> eid;
     Status s = FindEidByDevice(path, 0, &eid);
     JSFS_CHECK(s.IsOk());
-    JSFS_CHECK_EQ(eid.size(), static_cast<size_t>(32));
+    JSFS_CHECK_EQ(eid.size(), static_cast<size_t>(16));
     JSFS_CHECK_EQ(eid[0], 0x00);
     JSFS_CHECK_EQ(eid[15], 0xff);
 

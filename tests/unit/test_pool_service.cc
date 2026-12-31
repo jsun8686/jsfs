@@ -242,7 +242,7 @@ JSFS_TEST(PooldLinkRegistersMember)
     JSFS_CHECK(client.Create(kFsid, 4, 256ull * 1024 * 1024, 0).IsOk());
     JSFS_CHECK(client.Join(kFsid, 1, 60000).IsOk());
 
-    std::vector<uint8_t> eid(32, 0x5A);
+    std::vector<uint8_t> eid(16, 0x5A);
     uint32_t far_device = 1;
     std::vector<uint8_t> desc;
     Status s = client.Link(3, eid, &far_device, &desc);
@@ -250,7 +250,7 @@ JSFS_TEST(PooldLinkRegistersMember)
     JSFS_CHECK_EQ(far_device, 0u);
     JSFS_CHECK(desc.empty());
 
-    s = client.Link(3, std::vector<uint8_t>(16, 0), &far_device, &desc);
+    s = client.Link(3, std::vector<uint8_t>(8, 0), &far_device, &desc);
     JSFS_CHECK_EQ(s.code(), Code::Einval);
 
     client.Leave();

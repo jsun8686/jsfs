@@ -407,7 +407,7 @@ Status PooldClient::Link(uint32_t device_id, const std::vector<uint8_t>& eid,
     if (session_id_ == 0) {
         return Status::Error(Code::Enodev, "pool session not joined");
     }
-    if (far_device_out == nullptr || desc_out == nullptr || eid.size() != 32) {
+    if (far_device_out == nullptr || desc_out == nullptr || eid.size() != 16) {
         return Status::Error(Code::Einval, "invalid link args");
     }
     control::Writer w;

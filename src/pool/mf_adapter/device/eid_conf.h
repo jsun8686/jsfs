@@ -8,7 +8,7 @@
 
 namespace jsfs::pool {
 
-constexpr uint32_t kEidLen = 32;
+constexpr uint32_t kEidLen = 16;
 
 Status FindEidByDevice(const std::string& rootinfo_path, uint32_t device_id,
                        std::vector<uint8_t>* out);

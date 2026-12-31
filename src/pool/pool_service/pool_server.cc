@@ -22,7 +22,7 @@ constexpr uint64_t kIoTimeoutMs = 60000;
 constexpr uint64_t kHostGvaBase = 0x280000000000ull;
 constexpr uint64_t kDeviceGvaBase = 0x100000000000ull;
 constexpr uint64_t k2M = 2ull * 1024ull * 1024ull;
-constexpr uint32_t kEidWireLen = 32;
+constexpr uint32_t kEidWireLen = 16;
 
 uint64_t NowMs()
 {
