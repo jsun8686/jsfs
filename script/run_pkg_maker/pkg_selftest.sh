@@ -4,11 +4,6 @@ set -e
 PKG_MAKER_DIR=$(cd "$(dirname "$0")" && pwd)
 PROJECT_DIR=$(cd "${PKG_MAKER_DIR}/../.." && pwd)
 
-if [ ! -d "${PROJECT_DIR}/build" ]; then
-    echo "pkg selftest: build directory missing" >&2
-    exit 77
-fi
-
 bash "${PROJECT_DIR}/script/build_and_pack.sh" >/dev/null
 
 VERSION=$(cat "${PROJECT_DIR}/VERSION" | tr -d '[:space:]')

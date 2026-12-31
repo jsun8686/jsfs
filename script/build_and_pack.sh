@@ -2,7 +2,7 @@
 set -e
 
 PROJECT_DIR=$(cd "$(dirname "$0")/.." && pwd)
-BUILD_DIR="${JSFS_BUILD_DIR:-${PROJECT_DIR}/build}"
+BUILD_DIR="${JSFS_BUILD_DIR:-${PROJECT_DIR}/build-pkg}"
 
 cmake -S "${PROJECT_DIR}" -B "${BUILD_DIR}" >/dev/null
 cmake --build "${BUILD_DIR}" -j >/dev/null
