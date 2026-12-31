@@ -15,25 +15,12 @@ constexpr uint64_t kProbeSize = 256;
 
 MetaStore::MetaStore(pool::IPoolBackend* backend, uint64_t fsid) : backend_(backend), fsid_(fsid) {}
 
-Status MetaStore::Init(MetaAllocator* allocator, uint32_t staging_blocks)
+Status MetaStore::Init(MetaAllocator* allocator)
 {
-    if (allocator == nullptr || staging_blocks == 0) {
+    if (allocator == nullptr) {
         return Status::Error(Code::Einval, "invalid metastore init params");
     }
     allocator_ = allocator;
-    for (uint32_t i = 0; i < staging_blocks; ++i) {
-        Gva gva;
-        Status s = allocator->AllocBlock(4096, &gva);
-        if (s.IsError()) {
-            return s;
-        }
-        pool::LocalView view;
-        s = backend_->GvaToLocalPtr(gva, &view);
-        if (s.IsError()) {
-            return s;
-        }
-        staging_.push_back({gva, view.ptr});
-    }
     return Status::Ok();
 }
 
@@ -47,56 +34,14 @@ uint64_t MetaStore::fsid() const noexcept
     return fsid_;
 }
 
-Status MetaStore::NextStaging(Gva* gva, void** ptr) const
-{
-    if (staging_.empty()) {
-        return Status::Error(Code::Internal, "staging not initialized");
-    }
-    const Staging& s = staging_[next_staging_ % staging_.size()];
-    next_staging_ += 1;
-    *gva = s.gva;
-    *ptr = s.ptr;
-    return Status::Ok();
-}
-
 Status MetaStore::ReadRange(Gva from, void* out, uint64_t size) const
 {
-    pool::LocalView local;
-    Status s = backend_->GvaToLocalPtr(from, &local);
-    if (s.IsOk()) {
-        std::memcpy(out, local.ptr, size);
-        return Status::Ok();
-    }
-    Gva staging_gva;
-    void* staging_ptr = nullptr;
-    s = NextStaging(&staging_gva, &staging_ptr);
-    if (s.IsError()) {
-        return s;
-    }
-    s = backend_->Copy(from, staging_gva, size, 0);
-    if (s.IsError()) {
-        return s;
-    }
-    std::memcpy(out, staging_ptr, size);
-    return Status::Ok();
+    return backend_->ReadRange(from, out, size);
 }
 
 Status MetaStore::WriteRange(Gva to, const void* raw, uint64_t size)
 {
-    pool::LocalView local;
-    Status s = backend_->GvaToLocalPtr(to, &local);
-    if (s.IsOk()) {
-        std::memcpy(local.ptr, raw, size);
-        return Status::Ok();
-    }
-    Gva staging_gva;
-    void* staging_ptr = nullptr;
-    s = NextStaging(&staging_gva, &staging_ptr);
-    if (s.IsError()) {
-        return s;
-    }
-    std::memcpy(staging_ptr, raw, size);
-    return backend_->Copy(staging_gva, to, size, 0);
+    return backend_->WriteRange(to, raw, size);
 }
 
 Status MetaStore::ReadBlock(Gva block, void* out4096) const

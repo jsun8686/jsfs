@@ -31,7 +31,7 @@ if [ -z "${BIN_DIR}" ]; then
     if [ -x "${SCRIPT_DIR}/../bin/jsfs_daemon" ]; then
         BIN_DIR="${SCRIPT_DIR}/.."
     else
-        BIN_DIR="${SCRIPT_DIR}/../../build"
+        BIN_DIR="${SCRIPT_DIR}/../build"
     fi
 fi
 DAEMON_BIN="${BIN_DIR}/bin/jsfs_daemon"

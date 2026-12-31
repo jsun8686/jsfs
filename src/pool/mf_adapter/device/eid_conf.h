@@ -8,7 +8,11 @@
 
 namespace jsfs::pool {
 
-Status LoadEidConf(const std::string& path, uint32_t world,
-                   std::vector<std::vector<uint8_t>>* out);
+constexpr uint32_t kEidLen = 32;
+
+Status FindEidByDevice(const std::string& rootinfo_path, uint32_t device_id,
+                       std::vector<uint8_t>* out);
+
+std::string DefaultRootInfoPath();
 
 }  // namespace jsfs::pool

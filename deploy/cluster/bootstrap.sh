@@ -69,10 +69,9 @@ if [ -n "$JSFS_FSID" ]; then
     WORLD=${JSFS_WORLD:-1}
     DRAM=${JSFS_DRAM:-536870912}
     HBM=${JSFS_HBM:-0}
-    DATA_DIR=${JSFS_DATA_DIR:-/dev/shm}
     "$MKFS_BIN" --fsid "$JSFS_FSID" --world "$WORLD" --dram "$DRAM" --hbm "$HBM" \
-        --dir "$DATA_DIR" --store "$HOST:$PORT" --poold "$POOLD_HOST:$POOLD_PORT"
-    echo "bootstrap: pool registered fsid=$JSFS_FSID data_dir=$DATA_DIR"
+        --store "$HOST:$PORT" --poold "$POOLD_HOST:$POOLD_PORT"
+    echo "bootstrap: pool registered fsid=$JSFS_FSID"
 fi
 
 wait $STORE_PID

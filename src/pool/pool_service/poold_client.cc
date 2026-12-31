@@ -14,13 +14,14 @@
 #include <vector>
 
 #include "frame.h"
+#include "log.h"
 #include "pool_protocol.h"
 
 namespace jsfs::pool {
 
 namespace {
 
-constexpr uint64_t kRpcTimeoutMs = 5000;
+constexpr uint64_t kRpcTimeoutMs = 60000;
 
 Status ConnectWithTimeout(const std::string& host, uint16_t port, uint64_t timeout_ms, int* out_fd)
 {
@@ -179,6 +180,10 @@ Status PooldClient::Call(uint16_t opcode, const std::vector<uint8_t>& payload,
                 if (errno == EINTR) {
                     continue;
                 }
+                JSFS_LOG_ERROR("poold", "call send failed opcode=%u fd=%d errno=%d sent=%llu/%llu",
+                               request.opcode, fd_, errno,
+                               static_cast<unsigned long long>(done),
+                               static_cast<unsigned long long>(raw.size()));
                 return Status::Error(Code::Eio, "poold send failed");
             }
             done += static_cast<size_t>(n);
@@ -331,8 +336,114 @@ Status PooldClient::Alloc(Media media, uint64_t size, GvaInfo* out)
     return Status::Ok();
 }
 
-void PooldClient::RenewLoop()
+Status PooldClient::ReadRange(Gva gva, void* out, uint64_t size)
 {
+    if (session_id_ == 0) {
+        return Status::Error(Code::Enodev, "pool session not joined");
+    }
+    if (out == nullptr || size == 0) {
+        return Status::Error(Code::Einval, "invalid read range");
+    }
+    control::Writer w;
+    w.U64(session_id_);
+    w.U64(gva.Value());
+    w.U64(size);
+    uint16_t resp_opcode = 0;
+    std::vector<uint8_t> resp;
+    Status s = Call(control::kOpPoolRead, w.buf, &resp_opcode, &resp);
+    if (s.IsError()) {
+        return s;
+    }
+    control::Reader reader;
+    reader.data = resp.data();
+    reader.size = resp.size();
+    uint32_t proto = control::kProtoError;
+    if (reader.U32(&proto).IsError()) {
+        return Status::Error(Code::Eio, "malformed read response");
+    }
+    s = ProtoToStatus(proto, "pool read failed");
+    if (s.IsError()) {
+        return s;
+    }
+    if (reader.size - reader.pos < size) {
+        return Status::Error(Code::Eio, "pool read response truncated");
+    }
+    std::memcpy(out, reader.data + reader.pos, static_cast<size_t>(size));
+    return Status::Ok();
+}
+
+Status PooldClient::WriteRange(Gva gva, const void* data, uint64_t size)
+{
+    if (session_id_ == 0) {
+        return Status::Error(Code::Enodev, "pool session not joined");
+    }
+    if (data == nullptr || size == 0) {
+        return Status::Error(Code::Einval, "invalid write range");
+    }
+    control::Writer w;
+    w.U64(session_id_);
+    w.U64(gva.Value());
+    w.U64(size);
+    w.Buf(static_cast<const uint8_t*>(data), static_cast<size_t>(size));
+    uint16_t resp_opcode = 0;
+    std::vector<uint8_t> resp;
+    Status s = Call(control::kOpPoolWrite, w.buf, &resp_opcode, &resp);
+    if (s.IsError()) {
+        return s;
+    }
+    control::Reader reader;
+    reader.data = resp.data();
+    reader.size = resp.size();
+    uint32_t proto = control::kProtoError;
+    if (reader.U32(&proto).IsError()) {
+        return Status::Error(Code::Eio, "malformed write response");
+    }
+    return ProtoToStatus(proto, "pool write failed");
+}
+
+Status PooldClient::Link(uint32_t device_id, const std::vector<uint8_t>& eid,
+                         uint32_t* far_device_out, std::vector<uint8_t>* desc_out)
+{
+    if (session_id_ == 0) {
+        return Status::Error(Code::Enodev, "pool session not joined");
+    }
+    if (far_device_out == nullptr || desc_out == nullptr || eid.size() != 32) {
+        return Status::Error(Code::Einval, "invalid link args");
+    }
+    control::Writer w;
+    w.U64(session_id_);
+    w.U32(rank_);
+    w.U32(device_id);
+    w.Buf(eid.data(), eid.size());
+    uint16_t resp_opcode = 0;
+    std::vector<uint8_t> resp;
+    Status s = Call(control::kOpPoolLink, w.buf, &resp_opcode, &resp);
+    if (s.IsError()) {
+        return s;
+    }
+    control::Reader reader;
+    reader.data = resp.data();
+    reader.size = resp.size();
+    uint32_t proto = control::kProtoError;
+    if (reader.U32(&proto).IsError()) {
+        return Status::Error(Code::Eio, "malformed link response");
+    }
+    s = ProtoToStatus(proto, "pool link failed");
+    if (s.IsError()) {
+        return s;
+    }
+    uint32_t far_device = 0;
+    uint32_t desc_len = 0;
+    if (reader.U32(&far_device).IsError() || reader.U32(&desc_len).IsError() ||
+        reader.size - reader.pos < desc_len) {
+        return Status::Error(Code::Eio, "malformed link response");
+    }
+    *far_device_out = far_device;
+    desc_out->assign(reader.data + reader.pos, reader.data + reader.pos + desc_len);
+    return Status::Ok();
+}
+
+void PooldClient::RenewLoop(){
     const uint32_t interval = ttl_ms_ / 3 == 0 ? 1 : ttl_ms_ / 3;
     while (running_.load()) {
         for (uint32_t waited = 0; waited < interval && running_.load(); waited += 20) {

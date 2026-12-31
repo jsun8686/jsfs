@@ -26,6 +26,10 @@ public:
     Status Join(uint64_t fsid, uint32_t requested_rank, uint32_t ttl_ms);
     Status Leave();
     Status Alloc(Media media, uint64_t size, GvaInfo* out);
+    Status ReadRange(Gva gva, void* out, uint64_t size);
+    Status WriteRange(Gva gva, const void* data, uint64_t size);
+    Status Link(uint32_t device_id, const std::vector<uint8_t>& eid,
+                uint32_t* far_device_out, std::vector<uint8_t>* desc_out);
 
     uint64_t session_id() const;
     uint32_t rank() const;

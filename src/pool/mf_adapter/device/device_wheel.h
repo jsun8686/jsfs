@@ -21,7 +21,8 @@ struct WheelHostConfig {
     std::string rt_lib = "libascendcl.so";
     std::string hcomm_lib = "libhcomm.so";
     std::string fatbin;
-    std::string eid_conf = "/etc/jsfs/jsfs_eid.conf";
+    std::vector<uint8_t> self_eid;
+    std::vector<std::vector<uint8_t>> peer_eids;
     uint64_t link_timeout_ms = 60000;
 };
 

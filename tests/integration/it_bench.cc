@@ -59,7 +59,7 @@ JSFS_TEST(bench_suites_run)
     JSFS_CHECK_EQ(std::system(command), 0);
 
     std::snprintf(command, sizeof(command), "%s --fsid %s --store %s --suite copy,meta "
-                                             "--rounds 3 2>/dev/null",
+                                             "--rounds 3 2>&1",
                   JSFS_BENCH_PATH, FsidArg(fsid).c_str(), store_addr.c_str());
     FILE* pipe = ::popen(command, "r");
     JSFS_CHECK(pipe != nullptr);

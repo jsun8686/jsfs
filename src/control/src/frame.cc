@@ -123,7 +123,7 @@ Status DecodeFrameHeader(const uint8_t* raw, size_t size, uint32_t* total_len, u
     *request_id = get32(8);
     *opcode = get16(12);
     *flags = get16(14);
-    if (*total_len < kFrameHeaderSize || *total_len > 16u * 1024 * 1024) {
+    if (*total_len < kFrameHeaderSize || *total_len > 64u * 1024 * 1024) {
         return Status::Error(Code::Eio, "frame length invalid");
     }
     return Status::Ok();

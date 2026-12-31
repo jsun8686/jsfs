@@ -7,7 +7,7 @@ if [ -z "${BIN_DIR}" ]; then
     if [ -x "${SCRIPT_DIR}/../bin/jsfs_store" ]; then
         BIN_DIR="${SCRIPT_DIR}/.."
     else
-        BIN_DIR="${SCRIPT_DIR}/../../build"
+        BIN_DIR="${SCRIPT_DIR}/../build"
     fi
 fi
 STORE_BIN="${BIN_DIR}/bin/jsfs_store"
@@ -90,7 +90,7 @@ if ! wait_port "${POOLD_PORT}"; then
 fi
 
 "${MKFS_BIN}" --fsid "${FSDI}" --world 4 --dram 536870912 --hbm 268435456 \
-    --dir /dev/shm --store "${STORE_ADDR}" --poold "${POOLD_ADDR}" >/dev/null
+    --store "${STORE_ADDR}" --poold "${POOLD_ADDR}" >/dev/null
 
 bash "${DEPLOY_DIR}/jsfs-mount.sh" --fsid "${FSDI}" --mount "${MOUNT}" --store "${STORE_ADDR}"
 
@@ -109,9 +109,9 @@ if [ $? -ne 0 ]; then
     echo "selftest: status output missing fsid=${FSDI}" >&2
     exit 1
 fi
-echo "${STATUS_OUT}" | grep -q "pool: fsid="
+echo "${STATUS_OUT}" | grep -q "jsfs_poold"
 if [ $? -ne 0 ]; then
-    echo "selftest: status output missing pool entry" >&2
+    echo "selftest: status output missing pool section" >&2
     exit 1
 fi
 

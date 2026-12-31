@@ -4,11 +4,11 @@ add_library(jsfs_pool_api INTERFACE)
 target_include_directories(jsfs_pool_api INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(jsfs_pool_api INTERFACE jsfs_common)
 
-add_subdirectory(posix_shm_adapter)
+add_subdirectory(simu_adapter)
 add_subdirectory(mf_adapter)
 add_subdirectory(pool_service)
 
 add_library(jsfs_pool STATIC
   src/pool_registry.cc
 )
-target_link_libraries(jsfs_pool PUBLIC jsfs_pool_api jsfs_pool_shm jsfs_pool_mf jsfs_pool_service)
+target_link_libraries(jsfs_pool PUBLIC jsfs_pool_api jsfs_pool_simu jsfs_pool_mf jsfs_pool_service)

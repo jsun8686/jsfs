@@ -28,7 +28,7 @@ class MetaStore {
 public:
     MetaStore(pool::IPoolBackend* backend, uint64_t fsid);
 
-    Status Init(MetaAllocator* allocator, uint32_t staging_blocks);
+    Status Init(MetaAllocator* allocator);
 
     pool::IPoolBackend* backend() const noexcept;
     uint64_t fsid() const noexcept;
@@ -45,17 +45,10 @@ public:
 private:
     Status ReadRange(Gva from, void* out, uint64_t size) const;
     Status WriteRange(Gva to, const void* raw, uint64_t size);
-    Status NextStaging(Gva* gva, void** ptr) const;
 
     pool::IPoolBackend* backend_;
     MetaAllocator* allocator_;
     uint64_t fsid_;
-    struct Staging {
-        Gva gva;
-        void* ptr;
-    };
-    std::vector<Staging> staging_;
-    mutable uint32_t next_staging_ = 0;
 };
 
 }  // namespace jsfs::meta

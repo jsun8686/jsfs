@@ -8,13 +8,13 @@ GVA 统一编址共享内存文件系统。设计文档：`docs/design_jsfs.md`�
 wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure"
 ```
 
-- WSL 全链路（mkfs/daemon/SDK/测试）默认走 `posix_shm` 后端（backend 取自池记录，经 poold 集中分配）；26 项 ctest 全绿（test_mf_pool 与 run_mf_pool_it 按 JSFS_MF_FATBIN/JSFS_DEVICE_ID 门控 SKIP 77）
+- WSL 全链路（mkfs/daemon/SDK/测试）默认走 `simu` 后端（FAR 模型：poold 持资源段 + TCP 数据通道，backend 取自池记录）；26 项 ctest 全绿（test_mf_pool 与 run_mf_pool_it 按 JSFS_MF_FATBIN/JSFS_DEVICE_ID 门控 SKIP 77）
 - 必装依赖缺失一律 FATAL 不静默降级：libfuse3（fuse3 pkg-config，daemon 必需）、python3-dev + pybind11（JSFS_WITH_PYTHON 默认 ON，显式 OFF 可跳）
 - `JSFS_WITH_MF=ON` + `ASCEND_HOME_PATH`（含 asccomm 头）：编译 AIV kernel fatbin 并激活 `JSFS_MF_CANN` 实体路径（单 endpoint + `make_multi_channel_handle` 共享 Jetty 多通道，链接 libascendcl）；ON 但未设 ASCEND_HOME_PATH 或 kernel 工具链缺失 FATAL，host 头缺失 WARNING 走 dlsym 通道；SOC_VERSION 默认 `ascend950pr_9599`（`-D SOC_VERSION=` 可覆盖，板型经 `npu-smi info -t board` 确认）；mf 设备轮为真机数据面唯一执行形态（无 host memcpy 回退）
 - 设备轮 host 代码零 CANN 依赖编译（dlsym 回退通道路径）；运行时 env：`JSFS_DEVICE_ID`（NPU 物理卡号，mf 必填）、`JSFS_MF_FATBIN`（必填）、`JSFS_RT_LIB`/`JSFS_HCOMM_LIB`/`JSFS_EID_CONF`/`JSFS_MF_BLOCKDIM`/`JSFS_MF_LINK_TIMEOUT_MS`（详见设计文档 §4.2.3）
 - 池服务 `jsfs_poold`（独立进程，默认端口 7789）：POOL_CREATE/JOIN/RENEW/LEAVE/ALLOC/INFO；rank = 槽租约（join 自动/指定 + renew ttl/3 保活 + sweep 回收），空间集中分配（GVA 公式编址）；与 jsfs_store（7788，锁/记录/失效/成员）正交
 - 用户内存模型：递交段本端地址 = 用户注册内存的实际指针（jsfs_register_buffer 显式 HOST/DEVICE）或池 GVA（jsfs_io_batch_t.addr_type 批级类型，零值=GVA 兼容）；地址翻译在后端内部（v1 host 段编译期；v2 真机 kernel SIMT 翻译，接口不变）；SDK 无 alloc/map 接口、无池内 arena
-- `posix_shm_adapter` 池文件 `jsfs_shm_<fsid>`；`JSFS_RANK`/`JSFS_DATA_DIR`/`JSFS_BACKEND`/`JSFS_MF_DEVICE` 已删，发现唯一入口 = `store_url` → `pool:<fsid>` 记录 4 段 `data_dir|super_a|backend|poold_addr`
+- FAR 池模型（D12）：资源集中 poold（POOL_CREATE 时 mmap host 段/持卡 HBM），客户端零资源贡献；POOL_READ/WRITE 为通道块原语（meta/bounce 路径），POOL_LINK 实体化（mf Join 上报 rank/device_id/eid，下发 FAR MR 描述符——poold 侧经 halHostRegister→DVA→HcommMemReg→HcommMemExport 串联链导出，`CreateFarDevice` dlsym）；EID 唯一来源 `/etc/hccl_rootinfo.json`（`FindEidByDevice` 按 device_id 匹配）；`JSFS_RANK`/`JSFS_DATA_DIR`/`JSFS_BACKEND` 已删，发现唯一入口 = `store_url` → `pool:<fsid>` 记录 4 段 `<空>|super_a|backend|poold_addr`
 - 分布式锁不对外暴露：`jsfs.h` 10 函数；daemon 元数据写路径内部经 LEASE+fencing 加 EX 锁（锁 Release 先删 lease 再收续租线程，renew 线程分片 sleep 可中断）
 - 失效链路统一走 store watch（无 daemon 互联）：SDK commit / daemon 写完成（Invalidator 异步队列去抖合并）发布 `inval:<fsid>:<ino>`
 - `JSFS_EID_CONF` 兼容平文本（每行 32 hex、按 rank 序）与 hccl_rootinfo.json
@@ -31,7 +31,7 @@ wsl -e bash -lc "cd /mnt/d/code/jsfs && cmake -S . -B build && cmake --build bui
 include/jsfs.h          唯一对外 C 头（10 函数 + 错误码；无锁 API）
 src/common              Gva/Status/layout_codec/log
 src/pool                pool_backend.h/pool_registry.h（内部适配接口）
-  ├ posix_shm_adapter   /dev/shm 池（WSL 全链路默认；Allocate 转发 poold）
+  ├ simu_adapter        FAR 化 TCP 通道（原 posix_shm 改名，WSL 全链路默认）
   ├ mf_adapter          NPU 算子直驱数据面（DeviceWheel 设备轮唯一形态；device/eid_conf.cc EID 解析）
   └ pool_service        jsfs_poold（独立进程，端口 7789）：pool_server/poold_client/main
 src/meta                池内权威元数据

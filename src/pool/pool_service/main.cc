@@ -4,6 +4,7 @@
 #include <cstring>
 #include <thread>
 
+#include "far_device.h"
 #include "pool_server.h"
 
 namespace {
@@ -37,6 +38,10 @@ int main(int argc, char** argv)
     }
 
     jsfs::pool::PoolServer server;
+    jsfs::pool::IFarDevice* far_device = jsfs::pool::CreateFarDevice();
+    if (far_device != nullptr) {
+        server.SetFarDevice(far_device);
+    }
     const jsfs::Status s = server.Start(host, port);
     if (s.IsError()) {
         std::fprintf(stderr, "jsfs_poold: start failed: %s\n", s.message().c_str());

@@ -238,7 +238,6 @@ JSFS_TEST(control_interop_bootstrap_and_inval)
     auto* session = jsfs::client::CabiSession();
     JSFS_CHECK(session != nullptr);
     JSFS_CHECK(session->control_store() != nullptr);
-    JSFS_CHECK_EQ(session->data_dir(), std::string("/dev/shm"));
 
     {
         const uint64_t kLen = 2ull * 1024 * 1024 + 4096;

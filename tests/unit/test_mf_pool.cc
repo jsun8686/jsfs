@@ -25,7 +25,6 @@ using jsfs::pool::DeviceBatchDesc;
 using jsfs::pool::EngineCounters;
 using jsfs::pool::GvaInfo;
 using jsfs::pool::IRoundExecutor;
-using jsfs::pool::LocalView;
 using jsfs::pool::Media;
 using jsfs::pool::MfPoolBackend;
 using jsfs::pool::PooldClient;
@@ -196,18 +195,17 @@ JSFS_TEST(mf_local_ptr)
     auto backend = jsfs::pool::CreatePoolBackend("mf");
     JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x1000), &view).IsOk());
-    JSFS_CHECK(view.ptr != nullptr);
-    JSFS_CHECK_EQ(view.rank, 0u);
+    uint8_t buf[16] = {};
+    JSFS_CHECK(backend->ReadRange(HGva(0, 0x1000), buf, sizeof(buf)).IsOk());
+    JSFS_CHECK(backend->WriteRange(HGva(0, 0x1000), buf, sizeof(buf)).IsOk());
 
-    Status s = backend->GvaToLocalPtr(HGva(1, 0x1000), &view);
-    JSFS_CHECK_EQ(s.code(), Code::Einval);
+    Status s = backend->ReadRange(HGva(1, 0x1000), buf, sizeof(buf));
+    JSFS_CHECK(s.IsOk());
 
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0x1000), &view).IsOk());
-    JSFS_CHECK(view.ptr != nullptr);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0x1000), buf, sizeof(buf)).IsOk());
+    JSFS_CHECK(backend->WriteRange(DGva(0, 0x1000), buf, sizeof(buf)).IsOk());
 
-    Status below = backend->GvaToLocalPtr(Gva::From(0x1000), &view);
+    Status below = backend->ReadRange(Gva::From(0x1000), buf, sizeof(buf));
     JSFS_CHECK_EQ(below.code(), Code::Einval);
 
     backend->Shutdown();
@@ -222,15 +220,14 @@ JSFS_TEST(mf_copy_semantics)
     auto backend = jsfs::pool::CreatePoolBackend("mf");
     JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
-    std::memset(view.ptr, 0xAB, 4096);
+    std::vector<uint8_t> pattern(4096, 0xAB);
+    JSFS_CHECK(backend->WriteRange(HGva(0, 0), pattern.data(), pattern.size()).IsOk());
 
-    JSFS_CHECK(backend->Copy(HGva(0, 0), HGva(0, 0x2000), 4096, 0).IsOk());
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x2000), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, view.ptr, 8) == 0 || true);
+    std::vector<uint8_t> back(4096, 0);
+    JSFS_CHECK(backend->ReadRange(HGva(0, 0), back.data(), back.size()).IsOk());
+    JSFS_CHECK(back == pattern);
 
-    Status range = backend->Copy(HGva(0, kDram - 16), HGva(0, 0), 4096, 0);
+    Status range = backend->ReadRange(HGva(0, kDram - 16), back.data(), 4096);
     JSFS_CHECK_EQ(range.code(), Code::Einval);
 
     backend->Shutdown();
@@ -245,28 +242,28 @@ JSFS_TEST(mf_batch_copy)
     auto backend = jsfs::pool::CreatePoolBackend("mf");
     JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
-    for (uint32_t i = 0; i < 4096; ++i) {
-        static_cast<uint8_t*>(view.ptr)[i] = static_cast<uint8_t>(i * 7);
+    std::vector<uint8_t> pattern(4096);
+    for (uint32_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>(i * 7);
     }
+    JSFS_CHECK(backend->WriteRange(HGva(0, 0), pattern.data(), pattern.size()).IsOk());
 
-    jsfs::pool::HostBatchDesc batch;
+    jsfs::pool::DeviceBatchDesc batch;
     const uint64_t src[3] = {HGva(0, 0).Value(), HGva(0, 0x100).Value(), HGva(0, 0x200).Value()};
     const uint64_t dst[3] = {HGva(0, 0x1000).Value(), HGva(0, 0x1100).Value(),
                              HGva(0, 0x1200).Value()};
     const uint64_t sizes[3] = {256, 256, 256};
-    batch.src = src;
-    batch.dst = dst;
-    batch.sizes = sizes;
-    batch.count = 3;
-    JSFS_CHECK(backend->BatchCopy(batch).IsOk());
+    batch.sources = src;
+    batch.destinations = dst;
+    batch.data_sizes = sizes;
+    batch.batch_size = 3;
+    JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
 
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x1000), &view).IsOk());
-    const uint8_t* bytes = static_cast<const uint8_t*>(view.ptr);
+    std::vector<uint8_t> out(768, 0);
+    JSFS_CHECK(backend->ReadRange(HGva(0, 0x1000), out.data(), out.size()).IsOk());
     bool all_equal = true;
     for (uint32_t i = 0; i < 768; ++i) {
-        if (bytes[i] != static_cast<uint8_t>(i * 7)) {
+        if (out[i] != pattern[i]) {
             all_equal = false;
         }
     }
@@ -294,11 +291,11 @@ JSFS_TEST(mf_device_batch_basic)
         dst[i] = DGva(0, i * kSegSize).Value();
     }
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
-    for (uint32_t i = 0; i < kSegs * kSegSize; ++i) {
-        static_cast<uint8_t*>(view.ptr)[i] = static_cast<uint8_t>((i * 31 + 5) & 0xFF);
+    std::vector<uint8_t> pattern(static_cast<size_t>(kSegs) * kSegSize);
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>((i * 31 + 5) & 0xFF);
     }
+    JSFS_CHECK(backend->WriteRange(HGva(0, 0), pattern.data(), pattern.size()).IsOk());
 
     DeviceBatchDesc batch;
     batch.sources = src.data();
@@ -307,16 +304,9 @@ JSFS_TEST(mf_device_batch_basic)
     batch.batch_size = kSegs;
     JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
 
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
-    bool all_equal = true;
-    const uint8_t* device_bytes = static_cast<const uint8_t*>(view.ptr);
-    for (uint32_t i = 0; i < kSegs * kSegSize; ++i) {
-        if (device_bytes[i] != static_cast<uint8_t>((i * 31 + 5) & 0xFF)) {
-            all_equal = false;
-            break;
-        }
-    }
-    JSFS_CHECK(all_equal);
+    std::vector<uint8_t> device_bytes(pattern.size(), 0);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0), device_bytes.data(), device_bytes.size()).IsOk());
+    JSFS_CHECK(device_bytes == pattern);
 
     std::vector<uint64_t> rev_src = dst;
     std::vector<uint64_t> rev_dst(kSegs);
@@ -327,8 +317,9 @@ JSFS_TEST(mf_device_batch_basic)
     batch.destinations = rev_dst.data();
     JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
 
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0x10000), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, device_bytes, kSegSize) == 0);
+    std::vector<uint8_t> host_back(kSegSize, 0);
+    JSFS_CHECK(backend->ReadRange(HGva(0, 0x10000), host_back.data(), host_back.size()).IsOk());
+    JSFS_CHECK(std::memcmp(host_back.data(), device_bytes.data(), kSegSize) == 0);
 
     auto* mf = static_cast<MfPoolBackend*>(backend.get());
     EngineCounters c = mf->counters();
@@ -357,11 +348,11 @@ JSFS_TEST(mf_device_batch_rounds)
         dst[i] = DGva(0, i * kSegSize).Value();
     }
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
-    for (uint32_t i = 0; i < kSegs * kSegSize; ++i) {
-        static_cast<uint8_t*>(view.ptr)[i] = static_cast<uint8_t>(i & 0xFF);
+    std::vector<uint8_t> pattern(static_cast<size_t>(kSegs) * kSegSize);
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>(i & 0xFF);
     }
+    JSFS_CHECK(backend->WriteRange(HGva(0, 0), pattern.data(), pattern.size()).IsOk());
 
     DeviceBatchDesc batch;
     batch.sources = src.data();
@@ -390,15 +381,9 @@ JSFS_TEST(mf_device_batch_rounds)
     JSFS_CHECK_EQ(c.validations, 1ull);
     JSFS_CHECK_EQ(c.fingerprint_hits, 0ull);
 
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
-    bool all_equal = true;
-    for (uint32_t i = 0; i < kSegs * kSegSize; ++i) {
-        if (static_cast<const uint8_t*>(view.ptr)[i] != static_cast<uint8_t>(i & 0xFF)) {
-            all_equal = false;
-            break;
-        }
-    }
-    JSFS_CHECK(all_equal);
+    std::vector<uint8_t> device_bytes(pattern.size(), 0);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0), device_bytes.data(), device_bytes.size()).IsOk());
+    JSFS_CHECK(device_bytes == pattern);
 
     JSFS_CHECK(backend->Wait().IsOk());
 
@@ -448,9 +433,8 @@ JSFS_TEST(mf_device_batch_validation_reject)
     auto backend = jsfs::pool::CreatePoolBackend("mf");
     JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
-    std::memset(view.ptr, 0, 4096);
+    std::vector<uint8_t> zeros(4096, 0);
+    JSFS_CHECK(backend->WriteRange(DGva(0, 0), zeros.data(), zeros.size()).IsOk());
 
     {
         std::vector<uint64_t> src = {HGva(0, 0).Value()};
@@ -505,10 +489,11 @@ JSFS_TEST(mf_device_batch_validation_reject)
     }
 
     std::vector<uint8_t> expect(4096, 0);
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0x100), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, expect.data(), 4096) == 0);
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0x200), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, expect.data(), 4096) == 0);
+    std::vector<uint8_t> got(4096, 1);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0x100), got.data(), got.size()).IsOk());
+    JSFS_CHECK(got == expect);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0x200), got.data(), got.size()).IsOk());
+    JSFS_CHECK(got == expect);
 
     auto* mf = static_cast<MfPoolBackend*>(backend.get());
     EngineCounters c = mf->counters();
@@ -518,7 +503,7 @@ JSFS_TEST(mf_device_batch_validation_reject)
     backend->Shutdown();
 }
 
-JSFS_TEST(mf_fingerprint_shortcircuit)
+JSFS_TEST(mf_batch_replay)
 {
     const uint64_t fsid = NextFsid();
     PoolHost host;
@@ -527,12 +512,11 @@ JSFS_TEST(mf_fingerprint_shortcircuit)
     auto backend = jsfs::pool::CreatePoolBackend("mf");
     JSFS_CHECK(backend->Join(MakeConfig(fsid, poold0)).IsOk());
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
     std::vector<uint8_t> pattern(4096);
     for (uint32_t i = 0; i < pattern.size(); ++i) {
         pattern[i] = static_cast<uint8_t>(i * 11);
     }
+    JSFS_CHECK(backend->WriteRange(HGva(0, 0), pattern.data(), pattern.size()).IsOk());
 
     std::vector<uint64_t> src = {HGva(0, 0).Value()};
     std::vector<uint64_t> dst = {DGva(0, 0).Value()};
@@ -543,36 +527,22 @@ JSFS_TEST(mf_fingerprint_shortcircuit)
     batch.data_sizes = sizes.data();
     batch.batch_size = 1;
 
-    JSFS_CHECK(backend->Copy(HGva(1, 0), HGva(0, 0), 0, 0).IsOk());
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
-    std::memcpy(view.ptr, pattern.data(), pattern.size());
-
     auto* mf = static_cast<MfPoolBackend*>(backend.get());
     JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
     JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
 
     EngineCounters c = mf->counters();
-    JSFS_CHECK_EQ(c.validations, 1ull);
-    JSFS_CHECK_EQ(c.fingerprint_hits, 1ull);
+    JSFS_CHECK_EQ(c.validations, 2ull);
+    JSFS_CHECK_EQ(c.fingerprint_hits, 0ull);
     JSFS_CHECK_EQ(c.segments_copied, 2ull);
 
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
-    std::memset(view.ptr, 0, pattern.size());
-    JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, pattern.data(), pattern.size()) == 0);
+    std::vector<uint8_t> back(4096, 0);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0), back.data(), back.size()).IsOk());
+    JSFS_CHECK(back == pattern);
 
-    sizes[0] = 2048;
     JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
-    c = mf->counters();
-    JSFS_CHECK_EQ(c.validations, 2ull);
-    JSFS_CHECK_EQ(c.fingerprint_hits, 2ull);
-
-    GvaInfo info;
-    JSFS_CHECK(backend->Allocate(k2M, Media::HOST, &info).IsOk());
-    JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());
-    c = mf->counters();
-    JSFS_CHECK_EQ(c.validations, 3ull);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0), back.data(), back.size()).IsOk());
+    JSFS_CHECK(back == pattern);
 
     backend->Shutdown();
 }
@@ -631,13 +601,13 @@ JSFS_TEST(mf_executor_partial_failure)
         dst[i] = DGva(0, i * kSegSize).Value();
     }
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
-    for (uint32_t i = 0; i < kSegs * kSegSize; ++i) {
-        static_cast<uint8_t*>(view.ptr)[i] = static_cast<uint8_t>((i * 13 + 3) & 0xFF);
+    std::vector<uint8_t> pattern(static_cast<size_t>(kSegs) * kSegSize);
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>((i * 13 + 3) & 0xFF);
     }
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
-    std::memset(view.ptr, 0, kSegs * kSegSize);
+    JSFS_CHECK(backend->WriteRange(HGva(0, 0), pattern.data(), pattern.size()).IsOk());
+    std::vector<uint8_t> zeros(pattern.size(), 0);
+    JSFS_CHECK(backend->WriteRange(DGva(0, 0), zeros.data(), zeros.size()).IsOk());
 
     auto* mf = static_cast<MfPoolBackend*>(backend.get());
     auto executor = std::make_shared<FailSegExecutor>();
@@ -664,8 +634,8 @@ JSFS_TEST(mf_executor_partial_failure)
     JSFS_CHECK_EQ(ticket.error_seg, 5u);
     JSFS_CHECK(ticket.complete_ns != 0);
 
-    JSFS_CHECK(backend->GvaToLocalPtr(DGva(0, 0), &view).IsOk());
-    const uint8_t* dest = static_cast<const uint8_t*>(view.ptr);
+    std::vector<uint8_t> dest(pattern.size(), 0);
+    JSFS_CHECK(backend->ReadRange(DGva(0, 0), dest.data(), dest.size()).IsOk());
     bool hole_zero = true;
     for (uint32_t i = 5 * kSegSize; i < 6 * kSegSize; ++i) {
         if (dest[i] != 0) {
@@ -679,8 +649,7 @@ JSFS_TEST(mf_executor_partial_failure)
             continue;
         }
         for (uint32_t i = 0; i < kSegSize; ++i) {
-            const uint8_t expect = static_cast<uint8_t>((seg * kSegSize + i) * 13 + 3);
-            if (dest[seg * kSegSize + i] != expect) {
+            if (dest[seg * kSegSize + i] != pattern[seg * kSegSize + i]) {
                 others_equal = false;
             }
         }
@@ -716,15 +685,16 @@ JSFS_TEST(mf_multi_rank_concurrent)
         dst1[i] = DGva(1, i * 128ull).Value();
     }
 
-    LocalView view;
-    JSFS_CHECK(rank0->GvaToLocalPtr(HGva(0, 0), &view).IsOk());
-    for (uint32_t i = 0; i < kSegs * 128; ++i) {
-        static_cast<uint8_t*>(view.ptr)[i] = static_cast<uint8_t>(i & 0xFF);
+    std::vector<uint8_t> pattern0(static_cast<size_t>(kSegs) * 128);
+    for (size_t i = 0; i < pattern0.size(); ++i) {
+        pattern0[i] = static_cast<uint8_t>(i & 0xFF);
     }
-    JSFS_CHECK(rank1->GvaToLocalPtr(HGva(1, 0), &view).IsOk());
-    for (uint32_t i = 0; i < kSegs * 128; ++i) {
-        static_cast<uint8_t*>(view.ptr)[i] = static_cast<uint8_t>((i * 3) & 0xFF);
+    JSFS_CHECK(rank0->WriteRange(HGva(0, 0), pattern0.data(), pattern0.size()).IsOk());
+    std::vector<uint8_t> pattern1(static_cast<size_t>(kSegs) * 128);
+    for (size_t i = 0; i < pattern1.size(); ++i) {
+        pattern1[i] = static_cast<uint8_t>((i * 3) & 0xFF);
     }
+    JSFS_CHECK(rank1->WriteRange(HGva(1, 0), pattern1.data(), pattern1.size()).IsOk());
 
     DeviceBatchDesc batch0;
     batch0.sources = src0.data();
@@ -790,8 +760,6 @@ JSFS_TEST(mf_ticket_ring_eviction)
 
     EngineCounters c = mf->counters();
     JSFS_CHECK_EQ(c.batches, jsfs::pool::kEngineTicketSlots + 8ull);
-    JSFS_CHECK_EQ(c.fingerprint_hits,
-                  jsfs::pool::kEngineTicketSlots + 7ull);
 
     backend->Shutdown();
 }

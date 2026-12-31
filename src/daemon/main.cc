@@ -43,7 +43,7 @@ bool ParseStoreAddr(const char* text, std::string* host, uint16_t* port)
     return true;
 }
 
-bool ParsePoolRecord(const std::string& record, std::string* data_dir, uint64_t* super_a,
+bool ParsePoolRecord(const std::string& record, uint64_t* super_a,
                      std::string* backend, std::string* poold_host, uint16_t* poold_port)
 {
     size_t pos = 0;
@@ -57,10 +57,9 @@ bool ParsePoolRecord(const std::string& record, std::string* data_dir, uint64_t*
         fields.push_back(record.substr(pos, sep - pos));
         pos = sep + 1;
     }
-    if (fields.size() < 4 || fields[0].empty() || fields[3].empty()) {
+    if (fields.size() < 4 || fields[3].empty()) {
         return false;
     }
-    *data_dir = fields[0];
     *super_a = std::strtoull(fields[1].c_str(), nullptr, 16);
     *backend = fields[2];
     const std::string& poold = fields[3];
@@ -132,7 +131,7 @@ int main(int argc, char** argv)
         probe.Close();
         std::string poold_host;
         uint16_t poold_port = 0;
-        if (!ParsePoolRecord(record, &config.data_dir, &config.super_record_a,
+        if (!ParsePoolRecord(record, &config.super_record_a,
                              &config.backend_name, &poold_host, &poold_port)) {
             std::fprintf(stderr, "jsfs_daemon: pool record malformed\n");
             return 1;

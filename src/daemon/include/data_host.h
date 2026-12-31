@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -40,8 +41,7 @@ private:
     meta::MetaAllocator* allocator_;
     meta::ExtentTree* extents_;
     pool::IPoolBackend* backend_;
-    Gva bounce_gva_;
-    void* bounce_ptr_;
+    std::unique_ptr<uint8_t[]> bounce_;
     std::mutex mutex_;
     std::unordered_map<uint64_t, PlanEntry> plans_;
 };

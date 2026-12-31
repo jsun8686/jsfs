@@ -114,15 +114,14 @@ int main(int argc, char** argv)
     const uint32_t src_rank = poold.rank();
 
     if (phase == "submit") {
-        jsfs::pool::LocalView view;
-        s = backend->GvaToLocalPtr(jsfs::Gva::From(src_base), &view);
-        if (s.IsError()) {
-            std::fprintf(stderr, "mf_rank_probe: local ptr failed: %s\n", s.message().c_str());
-            return 1;
-        }
-        uint8_t* bytes = static_cast<uint8_t*>(view.ptr);
+        std::vector<uint8_t> pattern(static_cast<size_t>(kTotalBytes));
         for (uint64_t i = 0; i < kTotalBytes; ++i) {
-            bytes[i] = PatternByte(i, src_rank);
+            pattern[static_cast<size_t>(i)] = PatternByte(i, src_rank);
+        }
+        s = backend->WriteRange(jsfs::Gva::From(src_base), pattern.data(), kTotalBytes);
+        if (s.IsError()) {
+            std::fprintf(stderr, "mf_rank_probe: write source failed: %s\n", s.message().c_str());
+            return 1;
         }
 
         std::vector<uint64_t> src(kSegs);
@@ -147,20 +146,23 @@ int main(int argc, char** argv)
         std::printf("mf_rank_probe: rank=%u submitted %u bytes to rank=%u\n", src_rank,
                     kTotalBytes, peer_rank);
     } else {
-        jsfs::pool::LocalView view;
-        s = backend->GvaToLocalPtr(jsfs::Gva::From(src_base), &view);
-        if (s.IsError()) {
-            std::fprintf(stderr, "mf_rank_probe: local ptr failed: %s\n", s.message().c_str());
-            return 1;
+        std::vector<uint8_t> expected(static_cast<size_t>(kTotalBytes));
+        for (uint64_t i = 0; i < kTotalBytes; ++i) {
+            expected[static_cast<size_t>(i)] = PatternByte(i, peer_rank);
         }
-        const uint8_t* bytes = static_cast<const uint8_t*>(view.ptr);
+        std::vector<uint8_t> bytes(static_cast<size_t>(kTotalBytes));
         bool matched = false;
         for (uint32_t waited = 0; waited < kVerifyTimeoutMs / 50; ++waited) {
             matched = true;
-            for (uint64_t i = 0; i < kTotalBytes; ++i) {
-                if (bytes[i] != PatternByte(i, peer_rank)) {
-                    matched = false;
-                    break;
+            s = backend->ReadRange(jsfs::Gva::From(src_base), bytes.data(), kTotalBytes);
+            if (s.IsError()) {
+                matched = false;
+            } else {
+                for (uint64_t i = 0; i < kTotalBytes; ++i) {
+                    if (bytes[static_cast<size_t>(i)] != expected[static_cast<size_t>(i)]) {
+                        matched = false;
+                        break;
+                    }
                 }
             }
             if (matched) {

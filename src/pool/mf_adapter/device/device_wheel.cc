@@ -130,8 +130,7 @@ struct DeviceWheel::Impl {
     void* binary = nullptr;
     void* overflow_buf = nullptr;
 
-    Status LoadEids(std::vector<std::vector<uint8_t>>* out);
-    Status CreateEndpoint(const std::vector<std::vector<uint8_t>>& eids);
+    Status CreateEndpoint();
     Status ExchangeDescs();
     Status CreateChannels();
     Status WaitChannelsReady();
@@ -206,14 +205,12 @@ Status DeviceWheel::Init(const WheelHostConfig& config)
         return Status::Error(Code::Enodev, "kernel function not found: mf_batch_copy");
     }
 
-    std::vector<std::vector<uint8_t>> eids;
-    s = impl_->LoadEids(&eids);
-    if (s.IsError()) {
-        JSFS_LOG_ERROR("wheel", "init failed: load eids: %s", s.message().c_str());
+    if (impl_->config.self_eid.size() != kCommAddrEidLen) {
+        JSFS_LOG_ERROR("wheel", "init failed: self eid missing");
         Shutdown();
-        return s;
+        return Status::Error(Code::Einval, "self eid required");
     }
-    s = impl_->CreateEndpoint(eids);
+    s = impl_->CreateEndpoint();
     if (s.IsError()) {
         JSFS_LOG_ERROR("wheel", "init failed: create endpoint: %s", s.message().c_str());
         Shutdown();
@@ -223,18 +220,13 @@ Status DeviceWheel::Init(const WheelHostConfig& config)
     return Status::Ok();
 }
 
-Status DeviceWheel::Impl::LoadEids(std::vector<std::vector<uint8_t>>* out)
-{
-    return LoadEidConf(config.eid_conf, config.world, out);
-}
-
-Status DeviceWheel::Impl::CreateEndpoint(const std::vector<std::vector<uint8_t>>& eids)
+Status DeviceWheel::Impl::CreateEndpoint()
 {
     EndpointDesc desc;
     std::memset(&desc, 0, sizeof(desc));
     desc.protocol = CommProtocol::UbCtp;
     desc.comm_addr.type = CommAddrType::Eid;
-    std::memcpy(desc.comm_addr.eid, eids[config.rank].data(), kCommAddrEidLen);
+    std::memcpy(desc.comm_addr.eid, config.self_eid.data(), kCommAddrEidLen);
     desc.loc.loc_type = EndpointLocType::Device;
     desc.loc.device.dev_phy_id = static_cast<uint32_t>(config.device_id);
 
@@ -243,18 +235,17 @@ Status DeviceWheel::Impl::CreateEndpoint(const std::vector<std::vector<uint8_t>>
                        config.rank, config.device_id);
         return Status::Error(Code::Enodev, "HcommEndpointCreate failed");
     }
-    peers.resize(config.world);
-    for (uint32_t r = 0; r < config.world; ++r) {
-        if (r == config.rank) {
-            continue;
+    peers.resize(config.peer_eids.size());
+    for (uint32_t r = 0; r < config.peer_eids.size(); ++r) {
+        if (config.peer_eids[r].size() != kCommAddrEidLen) {
+            return Status::Error(Code::Einval, "peer eid malformed");
         }
         EndpointDesc peer;
         std::memset(&peer, 0, sizeof(peer));
         peer.protocol = CommProtocol::UbCtp;
         peer.comm_addr.type = CommAddrType::Eid;
-        std::memcpy(peer.comm_addr.eid, eids[r].data(), kCommAddrEidLen);
+        std::memcpy(peer.comm_addr.eid, config.peer_eids[r].data(), kCommAddrEidLen);
         peer.loc.loc_type = EndpointLocType::Device;
-        peer.loc.device.dev_phy_id = static_cast<uint32_t>(r);
         peers[r].ep_desc = peer;
     }
     return Status::Ok();

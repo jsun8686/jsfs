@@ -73,18 +73,20 @@ JSFS_TEST(torn_write_falls_back)
     JSFS_CHECK(SuperblockCommit(*env.store, loc, &committed).IsOk());
     JSFS_CHECK_EQ(committed.sequence, 3ull);
 
-    pool::LocalView view;
-    JSFS_CHECK(env.backend->GvaToLocalPtr(loc.record_b, &view).IsOk());
-    static_cast<uint8_t*>(view.ptr)[kSuperOfsRootGen] ^= 0x7;
+    uint8_t raw_b[4096];
+    JSFS_CHECK(env.backend->ReadRange(loc.record_b, raw_b, sizeof(raw_b)).IsOk());
+    raw_b[kSuperOfsRootGen] ^= 0x7;
+    JSFS_CHECK(env.backend->WriteRange(loc.record_b, raw_b, sizeof(raw_b)).IsOk());
 
     SuperblockData loaded;
     JSFS_CHECK(SuperblockLoad(*env.store, loc, &loaded).IsOk());
     JSFS_CHECK_EQ(loaded.sequence, 3ull);
     JSFS_CHECK_EQ(loaded.root_inode_gva, root);
 
-    pool::LocalView view_a;
-    JSFS_CHECK(env.backend->GvaToLocalPtr(loc.record_a, &view_a).IsOk());
-    static_cast<uint8_t*>(view_a.ptr)[kSuperOfsRootGva] ^= 0x7;
+    uint8_t raw_a[4096];
+    JSFS_CHECK(env.backend->ReadRange(loc.record_a, raw_a, sizeof(raw_a)).IsOk());
+    raw_a[kSuperOfsRootGva] ^= 0x7;
+    JSFS_CHECK(env.backend->WriteRange(loc.record_a, raw_a, sizeof(raw_a)).IsOk());
 
     JSFS_CHECK_EQ(SuperblockLoad(*env.store, loc, &loaded).code(), jsfs::Code::Eio);
 }

@@ -17,9 +17,7 @@ using jsfs::Gva;
 using jsfs::Status;
 using jsfs::pool::DeviceBatchDesc;
 using jsfs::pool::GvaInfo;
-using jsfs::pool::HostBatchDesc;
 using jsfs::pool::IPoolBackend;
-using jsfs::pool::LocalView;
 using jsfs::pool::Media;
 using jsfs::pool::PoolConfig;
 using jsfs_test::PoolHost;
@@ -31,22 +29,23 @@ constexpr uint64_t kDeviceGvaBase = 0x100000000000ull;
 uint64_t NextFsid()
 {
     static uint64_t counter = 0;
-    return (static_cast<uint64_t>(::getpid()) << 32) | (++counter);
+    return (static_cast<uint64_t>(::getpid()) << 32) | (++counter) |
+           (static_cast<uint64_t>(::time(nullptr)) << 12);
 }
 
 }  // namespace
 
 JSFS_TEST(registry)
 {
-    auto shm = jsfs::pool::CreatePoolBackend("posix_shm");
-    JSFS_CHECK(shm != nullptr);
+    auto simu = jsfs::pool::CreatePoolBackend("simu");
+    JSFS_CHECK(simu != nullptr);
     auto unknown = jsfs::pool::CreatePoolBackend("unknown_backend");
     JSFS_CHECK(unknown == nullptr);
 }
 
 JSFS_TEST(join_allocate_host)
 {
-    auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend = jsfs::pool::CreatePoolBackend("simu");
     JSFS_CHECK(backend != nullptr);
     const uint64_t fsid = NextFsid();
     PoolHost host;
@@ -83,12 +82,16 @@ JSFS_TEST(join_allocate_host)
     s = backend->Allocate(32 * k2M, Media::HOST, &bad_size);
     JSFS_CHECK_EQ(s.code(), Code::Enospc);
 
+    uint8_t probe[16];
+    JSFS_CHECK(backend->ReadRange(first.gva, probe, sizeof(probe)).IsOk());
+    JSFS_CHECK(backend->WriteRange(first.gva, probe, sizeof(probe)).IsOk());
+
     JSFS_CHECK(backend->Shutdown().IsOk());
 }
 
 JSFS_TEST(join_allocate_device)
 {
-    auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend = jsfs::pool::CreatePoolBackend("simu");
     const uint64_t fsid = NextFsid();
     PoolHost host;
     JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 4 * k2M));
@@ -101,7 +104,13 @@ JSFS_TEST(join_allocate_device)
     JSFS_CHECK(dev.gva.Value() < kHostGvaBase);
     JSFS_CHECK_EQ(dev.owner_rank, 0u);
 
-    auto no_hbm = jsfs::pool::CreatePoolBackend("posix_shm");
+    uint8_t pattern[16] = {};
+    JSFS_CHECK(backend->WriteRange(dev.gva, pattern, sizeof(pattern)).IsOk());
+    uint8_t back[16] = {};
+    JSFS_CHECK(backend->ReadRange(dev.gva, back, sizeof(back)).IsOk());
+    JSFS_CHECK(std::memcmp(pattern, back, sizeof(pattern)) == 0);
+
+    auto no_hbm = jsfs::pool::CreatePoolBackend("simu");
     const uint64_t no_hbm_fsid = NextFsid();
     PoolHost host2;
     JSFS_CHECK(host2.Start(no_hbm_fsid, 4, 8 * k2M, 0));
@@ -113,27 +122,31 @@ JSFS_TEST(join_allocate_device)
 
 JSFS_TEST(not_joined_rejects)
 {
-    auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend = jsfs::pool::CreatePoolBackend("simu");
     GvaInfo info;
     JSFS_CHECK_EQ(backend->Allocate(2 * k2M, Media::HOST, &info).code(), Code::Einval);
-    JSFS_CHECK_EQ(backend->Copy(Gva::From(1), Gva::From(2), 8, 0).code(), Code::Einval);
-    JSFS_CHECK_EQ(backend->GvaToLocalPtr(Gva::From(1), nullptr).code(), Code::Einval);
+    uint8_t buf[8] = {};
+    JSFS_CHECK_EQ(backend->ReadRange(Gva::From(1), buf, sizeof(buf)).code(), Code::Einval);
+    JSFS_CHECK_EQ(backend->WriteRange(Gva::From(1), buf, sizeof(buf)).code(), Code::Einval);
     JSFS_CHECK(backend->Shutdown().IsOk());
 }
 
 JSFS_TEST(param_mismatch)
 {
-    auto backend0 = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend0 = jsfs::pool::CreatePoolBackend("simu");
     const uint64_t fsid = NextFsid();
     PoolHost host;
     JSFS_CHECK(host.Start(fsid, 4, 16 * k2M, 0));
     JSFS_CHECK(backend0->Join(host.Config(fsid, host.first())).IsOk());
 
-    auto backend1 = jsfs::pool::CreatePoolBackend("posix_shm");
-    PoolConfig mismatched = host.Config(fsid, host.first());
-    mismatched.rank_id = 1;
-    mismatched.max_dram_size = 8 * k2M;
-    JSFS_CHECK_EQ(backend1->Join(mismatched).code(), Code::Einval);
+    auto backend1 = jsfs::pool::CreatePoolBackend("simu");
+    PoolConfig bad_rank = host.Config(fsid, host.first());
+    bad_rank.rank_id = 99;
+    JSFS_CHECK_EQ(backend1->Join(bad_rank).code(), Code::Einval);
+
+    PoolConfig bad_world = host.Config(fsid, host.first());
+    bad_world.world_size = 0;
+    JSFS_CHECK_EQ(backend1->Join(bad_world).code(), Code::Einval);
 
     PoolConfig same = host.Config(fsid, host.first());
     same.rank_id = 1;
@@ -142,10 +155,10 @@ JSFS_TEST(param_mismatch)
     JSFS_CHECK(backend0->Shutdown().IsOk());
 }
 
-JSFS_TEST(local_remote_semantics)
+JSFS_TEST(cross_rank_read_write)
 {
-    auto backend0 = jsfs::pool::CreatePoolBackend("posix_shm");
-    auto backend1 = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend0 = jsfs::pool::CreatePoolBackend("simu");
+    auto backend1 = jsfs::pool::CreatePoolBackend("simu");
     const uint64_t fsid = NextFsid();
     PoolHost host;
     JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 0));
@@ -159,24 +172,24 @@ JSFS_TEST(local_remote_semantics)
     GvaInfo remote_block;
     JSFS_CHECK(backend1->Allocate(2 * k2M, Media::HOST, &remote_block).IsOk());
 
-    LocalView local_view;
-    JSFS_CHECK(backend0->GvaToLocalPtr(local_block.gva, &local_view).IsOk());
-    JSFS_CHECK_EQ(local_view.rank, 0u);
-    const std::string pattern = "jsfs-shm-adapter-pattern";
-    std::memcpy(local_view.ptr, pattern.data(), pattern.size());
+    const std::string pattern = "jsfs-simu-adapter-pattern";
+    JSFS_CHECK(backend0->WriteRange(local_block.gva, pattern.data(), pattern.size()).IsOk());
 
-    LocalView rejected;
-    JSFS_CHECK_EQ(backend0->GvaToLocalPtr(remote_block.gva, &rejected).code(), Code::Einval);
-    JSFS_CHECK_EQ(backend1->GvaToLocalPtr(local_block.gva, &rejected).code(), Code::Einval);
+    DeviceBatchDesc batch;
+    const uint64_t srcs[1] = {local_block.gva.Value()};
+    const uint64_t dsts[1] = {remote_block.gva.Value()};
+    const uint64_t sizes[1] = {pattern.size()};
+    batch.sources = srcs;
+    batch.destinations = dsts;
+    batch.data_sizes = sizes;
+    batch.batch_size = 1;
+    JSFS_CHECK(backend0->DeviceBatchCopy(batch, nullptr).IsOk());
 
-    JSFS_CHECK(backend0->Copy(local_block.gva, remote_block.gva, pattern.size(), 0).IsOk());
+    char back[64] = {};
+    JSFS_CHECK(backend1->ReadRange(remote_block.gva, back, pattern.size()).IsOk());
+    JSFS_CHECK(std::memcmp(back, pattern.data(), pattern.size()) == 0);
 
-    LocalView remote_view;
-    JSFS_CHECK(backend1->GvaToLocalPtr(remote_block.gva, &remote_view).IsOk());
-    JSFS_CHECK_EQ(remote_view.rank, 1u);
-    JSFS_CHECK(std::memcmp(remote_view.ptr, pattern.data(), pattern.size()) == 0);
-
-    JSFS_CHECK_EQ(backend0->Copy(local_block.gva, remote_block.gva, 64 * k2M, 0).code(), Code::Einval);
+    JSFS_CHECK_EQ(backend0->ReadRange(Gva::From(0x1000), back, 16).code(), Code::Einval);
 
     backend0->Shutdown();
     backend1->Shutdown();
@@ -184,7 +197,7 @@ JSFS_TEST(local_remote_semantics)
 
 JSFS_TEST(enospc_rollback)
 {
-    auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend = jsfs::pool::CreatePoolBackend("simu");
     const uint64_t fsid = NextFsid();
     PoolHost host;
     JSFS_CHECK(host.Start(fsid, 1, 8 * k2M, 0));
@@ -207,8 +220,8 @@ JSFS_TEST(enospc_rollback)
 
 JSFS_TEST(batch_and_device_copy)
 {
-    auto backend0 = jsfs::pool::CreatePoolBackend("posix_shm");
-    auto backend1 = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend0 = jsfs::pool::CreatePoolBackend("simu");
+    auto backend1 = jsfs::pool::CreatePoolBackend("simu");
     const uint64_t fsid = NextFsid();
     PoolHost host;
     JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 4 * k2M));
@@ -224,22 +237,8 @@ JSFS_TEST(batch_and_device_copy)
     JSFS_CHECK(backend1->Allocate(2 * k2M, Media::HOST, &src1).IsOk());
     JSFS_CHECK(backend0->Allocate(2 * k2M, Media::DEVICE, &dev_dst).IsOk());
 
-    LocalView s0;
-    LocalView s1;
-    JSFS_CHECK(backend0->GvaToLocalPtr(src0.gva, &s0).IsOk());
-    JSFS_CHECK(backend1->GvaToLocalPtr(src1.gva, &s1).IsOk());
-    std::memcpy(s0.ptr, "batch-copy-segment-0", 20);
-    std::memcpy(s1.ptr, "batch-copy-segment-1", 20);
-
-    HostBatchDesc batch;
-    const uint64_t srcs[2] = {src0.gva.Value(), src1.gva.Value()};
-    const uint64_t dsts[2] = {dev_dst.gva.Value(), dev_dst.gva.Value() + 4096};
-    const uint64_t sizes[2] = {20, 20};
-    batch.src = srcs;
-    batch.dst = dsts;
-    batch.sizes = sizes;
-    batch.count = 2;
-    JSFS_CHECK(backend0->BatchCopy(batch).IsOk());
+    JSFS_CHECK(backend0->WriteRange(src0.gva, "batch-copy-segment-0", 20).IsOk());
+    JSFS_CHECK(backend1->WriteRange(src1.gva, "batch-copy-segment-1", 20).IsOk());
 
     DeviceBatchDesc dev_batch;
     const uint64_t dev_srcs[3] = {src0.gva.Value(), src1.gva.Value(), src0.gva.Value() + 4096};
@@ -253,27 +252,29 @@ JSFS_TEST(batch_and_device_copy)
     JSFS_CHECK(backend0->DeviceBatchCopy(dev_batch, nullptr).IsOk());
     JSFS_CHECK(backend0->Wait().IsOk());
 
-    LocalView dd;
-    JSFS_CHECK(backend0->GvaToLocalPtr(dev_dst.gva, &dd).IsOk());
-    JSFS_CHECK(std::memcmp(static_cast<char*>(dd.ptr) + 8192, "batch-copy-segment-0", 20) == 0);
-    JSFS_CHECK(std::memcmp(static_cast<char*>(dd.ptr) + 16384, "batch-copy-segment-1", 20) == 0);
+    char back0[32] = {};
+    char back1[32] = {};
+    JSFS_CHECK(backend0->ReadRange(dev_dst.gva + 8192, back0, 20).IsOk());
+    JSFS_CHECK(backend0->ReadRange(dev_dst.gva + 16384, back1, 20).IsOk());
+    JSFS_CHECK(std::memcmp(back0, "batch-copy-segment-0", 20) == 0);
+    JSFS_CHECK(std::memcmp(back1, "batch-copy-segment-1", 20) == 0);
 
-    HostBatchDesc bad;
-    bad.src = nullptr;
-    bad.dst = dsts;
-    bad.sizes = sizes;
-    bad.count = 2;
-    JSFS_CHECK_EQ(backend0->BatchCopy(bad).code(), Code::Einval);
+    DeviceBatchDesc bad;
+    bad.sources = nullptr;
+    bad.destinations = dev_dsts;
+    bad.data_sizes = dev_sizes;
+    bad.batch_size = 3;
+    JSFS_CHECK_EQ(backend0->DeviceBatchCopy(bad, nullptr).code(), Code::Einval);
 
-    HostBatchDesc oob;
+    DeviceBatchDesc oob;
     const uint64_t oob_srcs[1] = {src0.gva.Value()};
     const uint64_t oob_dsts[1] = {dev_dst.gva.Value() + 16 * k2M};
     const uint64_t oob_sizes[1] = {16};
-    oob.src = oob_srcs;
-    oob.dst = oob_dsts;
-    oob.sizes = oob_sizes;
-    oob.count = 1;
-    JSFS_CHECK_EQ(backend0->BatchCopy(oob).code(), Code::Einval);
+    oob.sources = oob_srcs;
+    oob.destinations = oob_dsts;
+    oob.data_sizes = oob_sizes;
+    oob.batch_size = 1;
+    JSFS_CHECK_EQ(backend0->DeviceBatchCopy(oob, nullptr).code(), Code::Einval);
 
     backend0->Shutdown();
     backend1->Shutdown();
@@ -281,7 +282,7 @@ JSFS_TEST(batch_and_device_copy)
 
 JSFS_TEST(user_host_segment)
 {
-    auto backend = jsfs::pool::CreatePoolBackend("posix_shm");
+    auto backend = jsfs::pool::CreatePoolBackend("simu");
     const uint64_t fsid = NextFsid();
     PoolHost host;
     JSFS_CHECK(host.Start(fsid, 4, 8 * k2M, 4 * k2M));
@@ -324,9 +325,9 @@ JSFS_TEST(user_host_segment)
     bad.dst_type = static_cast<uint32_t>(AddrType::kGva);
     JSFS_CHECK_EQ(backend->DeviceBatchCopy(bad, nullptr).code(), Code::Enodev);
 
-    LocalView view;
-    JSFS_CHECK(backend->GvaToLocalPtr(dev.gva, &view).IsOk());
-    JSFS_CHECK(std::memcmp(view.ptr, src.data(), src.size()) == 0);
+    std::vector<uint8_t> back(4096, 0);
+    JSFS_CHECK(backend->ReadRange(dev.gva, back.data(), back.size()).IsOk());
+    JSFS_CHECK(back == src);
 
     std::vector<uint8_t> expect(src.begin() + 16, src.begin() + 16 + 256);
     std::vector<uint8_t> out(256, 0);
@@ -336,6 +337,7 @@ JSFS_TEST(user_host_segment)
     batch.sources = reverse_src;
     batch.destinations = reverse_dst;
     batch.data_sizes = rsize;
+    batch.batch_size = 1;
     batch.src_type = static_cast<uint32_t>(AddrType::kGva);
     batch.dst_type = static_cast<uint32_t>(AddrType::kHost);
     JSFS_CHECK(backend->DeviceBatchCopy(batch, nullptr).IsOk());

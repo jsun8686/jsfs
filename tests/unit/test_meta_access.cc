@@ -102,9 +102,10 @@ JSFS_TEST(torn_write_detected_by_probe)
     Gva block;
     JSFS_CHECK(env0.store->CreateBlock(kRecordFile, Gva(), 0600, 0, 0, &block).IsOk());
 
-    pool::LocalView view;
-    JSFS_CHECK(env0.backend->GvaToLocalPtr(block, &view).IsOk());
-    static_cast<uint8_t*>(view.ptr)[kOfsMode] ^= 0x40;
+    uint8_t raw[4096];
+    JSFS_CHECK(env0.backend->ReadRange(block, raw, sizeof(raw)).IsOk());
+    raw[kOfsMode] ^= 0x40;
+    JSFS_CHECK(env0.backend->WriteRange(block, raw, sizeof(raw)).IsOk());
 
     BlockHead head;
     bool crc_ok = true;

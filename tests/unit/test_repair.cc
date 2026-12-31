@@ -76,9 +76,10 @@ JSFS_TEST(corrupt_page_detected)
     const Gva page = view.payload_gva();
     JSFS_CHECK(!page.IsZero());
 
-    jsfs::pool::LocalView local;
-    JSFS_CHECK(env.backend->GvaToLocalPtr(page, &local).IsOk());
-    static_cast<uint8_t*>(local.ptr)[kPageOfsSlots + 8] ^= 0xFF;
+    uint8_t page_raw[16384];
+    JSFS_CHECK(env.backend->ReadRange(page, page_raw, sizeof(page_raw)).IsOk());
+    page_raw[kPageOfsSlots + 8] ^= 0xFF;
+    JSFS_CHECK(env.backend->WriteRange(page, page_raw, sizeof(page_raw)).IsOk());
 
     RepairReport report;
     JSFS_CHECK(RepairScan(*env.store, root, &report).IsOk());
@@ -101,9 +102,10 @@ JSFS_TEST(corrupt_metablock_detected)
     JSFS_CHECK(env.store->CreateBlock(kRecordDir, root, 0755, 0, 0, &child).IsOk());
     JSFS_CHECK(tree.Insert(root, MakeEntry("child", child)).IsOk());
 
-    jsfs::pool::LocalView local;
-    JSFS_CHECK(env.backend->GvaToLocalPtr(child, &local).IsOk());
-    static_cast<uint8_t*>(local.ptr)[kOfsMode] ^= 0x10;
+    uint8_t child_raw[4096];
+    JSFS_CHECK(env.backend->ReadRange(child, child_raw, sizeof(child_raw)).IsOk());
+    child_raw[kOfsMode] ^= 0x10;
+    JSFS_CHECK(env.backend->WriteRange(child, child_raw, sizeof(child_raw)).IsOk());
 
     RepairReport report;
     JSFS_CHECK(RepairScan(*env.store, root, &report).IsOk());

@@ -27,7 +27,7 @@ constexpr uint64_t k2M = 2ull * 1024 * 1024;
 JSFS_TEST(PooldRegistryBackends)
 {
     JSFS_CHECK(jsfs::pool::CreatePoolBackend("mf") != nullptr);
-    JSFS_CHECK(jsfs::pool::CreatePoolBackend("posix_shm") != nullptr);
+    JSFS_CHECK(jsfs::pool::CreatePoolBackend("simu") != nullptr);
     JSFS_CHECK(jsfs::pool::CreatePoolBackend("unknown_backend") == nullptr);
 }
 
@@ -231,5 +231,31 @@ JSFS_TEST(PooldLeaveThenStale)
 }
 
 }  // namespace
+
+JSFS_TEST(PooldLinkRegistersMember)
+{
+    PoolServer server;
+    JSFS_CHECK(server.Start("127.0.0.1", 0).IsOk());
+
+    PooldClient client;
+    JSFS_CHECK(client.Connect("127.0.0.1", server.port()).IsOk());
+    JSFS_CHECK(client.Create(kFsid, 4, 256ull * 1024 * 1024, 0).IsOk());
+    JSFS_CHECK(client.Join(kFsid, 1, 60000).IsOk());
+
+    std::vector<uint8_t> eid(32, 0x5A);
+    uint32_t far_device = 1;
+    std::vector<uint8_t> desc;
+    Status s = client.Link(3, eid, &far_device, &desc);
+    JSFS_CHECK(s.IsOk());
+    JSFS_CHECK_EQ(far_device, 0u);
+    JSFS_CHECK(desc.empty());
+
+    s = client.Link(3, std::vector<uint8_t>(16, 0), &far_device, &desc);
+    JSFS_CHECK_EQ(s.code(), Code::Einval);
+
+    client.Leave();
+    client.Close();
+    server.Stop();
+}
 
 JSFS_TEST_MAIN()

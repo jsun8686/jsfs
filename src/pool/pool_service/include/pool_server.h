@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "far_device.h"
 #include "status.h"
 
 namespace jsfs::pool {
@@ -25,6 +26,8 @@ public:
     void Stop();
 
     uint16_t port() const;
+
+    void SetFarDevice(IFarDevice* device);
 
 private:
     void ServeConnection(int fd);

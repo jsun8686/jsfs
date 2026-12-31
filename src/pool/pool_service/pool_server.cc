@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,10 +18,11 @@ namespace jsfs::pool {
 namespace {
 
 constexpr uint64_t kSweepIntervalMs = 100;
-constexpr uint64_t kIoTimeoutMs = 5000;
+constexpr uint64_t kIoTimeoutMs = 60000;
 constexpr uint64_t kHostGvaBase = 0x280000000000ull;
 constexpr uint64_t kDeviceGvaBase = 0x100000000000ull;
 constexpr uint64_t k2M = 2ull * 1024ull * 1024ull;
+constexpr uint32_t kEidWireLen = 32;
 
 uint64_t NowMs()
 {
@@ -28,6 +30,34 @@ uint64_t NowMs()
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
+
+struct FarSegment {
+    void* base = nullptr;
+    uint64_t size = 0;
+
+    FarSegment() = default;
+    FarSegment(const FarSegment&) = delete;
+    FarSegment& operator=(const FarSegment&) = delete;
+
+    ~FarSegment()
+    {
+        if (base != nullptr) {
+            ::munmap(base, static_cast<size_t>(size));
+        }
+    }
+
+    bool Init(uint64_t bytes)
+    {
+        void* p = ::mmap(nullptr, static_cast<size_t>(bytes), PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) {
+            return false;
+        }
+        base = p;
+        size = bytes;
+        return true;
+    }
+};
 
 struct PoolState {
     uint64_t fsid = 0;
@@ -37,6 +67,13 @@ struct PoolState {
     std::vector<uint64_t> host_used;
     std::vector<uint64_t> device_used;
     std::vector<uint64_t> rank_owner;
+    FarSegment host_seg;
+    FarSegment device_seg;
+    std::vector<uint8_t> far_desc;
+
+    PoolState() = default;
+    PoolState(const PoolState&) = delete;
+    PoolState& operator=(const PoolState&) = delete;
 };
 
 struct SessionState {
@@ -44,7 +81,34 @@ struct SessionState {
     uint64_t fsid = 0;
     uint32_t rank = 0;
     uint64_t expire_ms = 0;
+    uint32_t device_id = 0xFFFFFFFFu;
+    std::vector<uint8_t> eid;
 };
+
+bool ResolveFarRange(const PoolState& pool, uint64_t gva, uint64_t size, FarSegment** seg,
+                     uint64_t* offset)
+{
+    if (gva >= kHostGvaBase) {
+        const uint64_t rel = gva - kHostGvaBase;
+        const uint64_t total = static_cast<uint64_t>(pool.world) * pool.max_dram;
+        if (rel < total && size <= total - rel && pool.host_seg.base != nullptr) {
+            *seg = const_cast<FarSegment*>(&pool.host_seg);
+            *offset = rel;
+            return true;
+        }
+        return false;
+    }
+    if (gva >= kDeviceGvaBase) {
+        const uint64_t rel = gva - kDeviceGvaBase;
+        const uint64_t total = static_cast<uint64_t>(pool.world) * pool.max_hbm;
+        if (rel < total && size <= total - rel && pool.device_seg.base != nullptr) {
+            *seg = const_cast<FarSegment*>(&pool.device_seg);
+            *offset = rel;
+            return true;
+        }
+    }
+    return false;
+}
 
 }  // namespace
 
@@ -53,6 +117,7 @@ struct PoolServer::Impl {
     std::unordered_map<uint64_t, PoolState> pools;
     std::unordered_map<uint64_t, SessionState> sessions;
     uint64_t next_session = 1;
+    IFarDevice* far_device = nullptr;
 
     int listen_fd = -1;
     uint16_t port = 0;
@@ -103,6 +168,11 @@ PoolServer::~PoolServer()
 uint16_t PoolServer::port() const
 {
     return impl_->port;
+}
+
+void PoolServer::SetFarDevice(IFarDevice* device)
+{
+    impl_->far_device = device;
 }
 
 Status PoolServer::Start(const std::string& host, uint16_t port)
@@ -246,7 +316,8 @@ void PoolServer::ServeConnection(int fd)
                         if (impl_->pools.count(fsid) != 0) {
                             proto = pool::proto::kExists;
                         } else {
-                            PoolState pool;
+                            auto [it, inserted] = impl_->pools.try_emplace(fsid);
+                            PoolState& pool = it->second;
                             pool.fsid = fsid;
                             pool.world = world;
                             pool.max_dram = dram;
@@ -254,8 +325,25 @@ void PoolServer::ServeConnection(int fd)
                             pool.host_used.assign(world, 0);
                             pool.device_used.assign(world, 0);
                             pool.rank_owner.assign(world, 0);
-                            impl_->pools.emplace(fsid, pool);
-                            proto = pool::proto::kOk;
+                            if (!pool.host_seg.Init(static_cast<uint64_t>(world) * dram) ||
+                                (hbm != 0 &&
+                                 !pool.device_seg.Init(static_cast<uint64_t>(world) * hbm))) {
+                                impl_->pools.erase(it);
+                                proto = pool::proto::kNospc;
+                            } else if (impl_->far_device != nullptr) {
+                                std::vector<uint8_t> desc;
+                                const Status ds = impl_->far_device->RegisterHostSegment(
+                                    pool.host_seg.base, pool.host_seg.size, &desc);
+                                if (ds.IsError()) {
+                                    impl_->pools.erase(it);
+                                    proto = pool::proto::kNospc;
+                                } else {
+                                    pool.far_desc = std::move(desc);
+                                    proto = pool::proto::kOk;
+                                }
+                            } else {
+                                proto = pool::proto::kOk;
+                            }
                         }
                     }
                 }
@@ -401,6 +489,96 @@ void PoolServer::ServeConnection(int fd)
                         w.U64(it->second.max_dram);
                         w.U64(it->second.max_hbm);
                         w.U32(active);
+                    }
+                }
+                break;
+            }
+            case control::kOpPoolRead: {
+                uint64_t session_id = 0;
+                uint64_t gva = 0;
+                uint64_t size = 0;
+                if (reader.U64(&session_id).IsOk() && reader.U64(&gva).IsOk() &&
+                    reader.U64(&size).IsOk()) {
+                    std::lock_guard<std::mutex> guard(impl_->mutex);
+                    auto it = impl_->sessions.find(session_id);
+                    if (it == impl_->sessions.end() || now >= it->second.expire_ms) {
+                        if (it != impl_->sessions.end()) {
+                            impl_->ReleaseSessionLocked(session_id);
+                        }
+                        proto = pool::proto::kStale;
+                    } else {
+                        PoolState& pool = impl_->pools[it->second.fsid];
+                        FarSegment* seg = nullptr;
+                        uint64_t offset = 0;
+                        if (size == 0 || size > (1u << 20) * 16u ||
+                            !ResolveFarRange(pool, gva, size, &seg, &offset)) {
+                            proto = pool::proto::kInval;
+                        } else {
+                            proto = pool::proto::kOk;
+                            w.Buf(static_cast<const uint8_t*>(seg->base) + offset,
+                                  static_cast<size_t>(size));
+                        }
+                    }
+                }
+                break;
+            }
+            case control::kOpPoolWrite: {
+                uint64_t session_id = 0;
+                uint64_t gva = 0;
+                uint64_t size = 0;
+                if (reader.U64(&session_id).IsOk() && reader.U64(&gva).IsOk() &&
+                    reader.U64(&size).IsOk() && request.payload.size() >= 24 + size) {
+                    std::lock_guard<std::mutex> guard(impl_->mutex);
+                    auto it = impl_->sessions.find(session_id);
+                    if (it == impl_->sessions.end() || now >= it->second.expire_ms) {
+                        if (it != impl_->sessions.end()) {
+                            impl_->ReleaseSessionLocked(session_id);
+                        }
+                        proto = pool::proto::kStale;
+                    } else {
+                        PoolState& pool = impl_->pools[it->second.fsid];
+                        FarSegment* seg = nullptr;
+                        uint64_t offset = 0;
+                        if (size == 0 || size > (1u << 20) * 16u ||
+                            !ResolveFarRange(pool, gva, size, &seg, &offset)) {
+                            proto = pool::proto::kInval;
+                        } else {
+                            std::memcpy(static_cast<uint8_t*>(seg->base) + offset,
+                                        request.payload.data() + 24, static_cast<size_t>(size));
+                            proto = pool::proto::kOk;
+                        }
+                    }
+                }
+                break;
+            }
+            case control::kOpPoolLink: {
+                uint64_t session_id = 0;
+                uint32_t rank = 0;
+                uint32_t device_id = 0;
+                if (reader.U64(&session_id).IsOk() && reader.U32(&rank).IsOk() &&
+                    reader.U32(&device_id).IsOk() &&
+                    request.payload.size() >= 16 + kEidWireLen) {
+                    std::vector<uint8_t> eid(request.payload.begin() + 16,
+                                             request.payload.begin() + 16 + kEidWireLen);
+                    std::lock_guard<std::mutex> guard(impl_->mutex);
+                    auto it = impl_->sessions.find(session_id);
+                    if (it == impl_->sessions.end() || now >= it->second.expire_ms) {
+                        if (it != impl_->sessions.end()) {
+                            impl_->ReleaseSessionLocked(session_id);
+                        }
+                        proto = pool::proto::kStale;
+                    } else if (rank != it->second.rank) {
+                        proto = pool::proto::kInval;
+                    } else {
+                        it->second.device_id = device_id;
+                        it->second.eid = std::move(eid);
+                        const PoolState& pool = impl_->pools[it->second.fsid];
+                        proto = pool::proto::kOk;
+                        w.U32(pool.far_desc.empty() ? 0u : 1u);
+                        w.U32(static_cast<uint32_t>(pool.far_desc.size()));
+                        if (!pool.far_desc.empty()) {
+                            w.Buf(pool.far_desc.data(), pool.far_desc.size());
+                        }
                     }
                 }
                 break;

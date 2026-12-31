@@ -63,7 +63,6 @@ Status DaemonCore::Init(const DaemonConfig& config)
     pool_config.rank_id = config.rank_id;
     pool_config.max_dram_size = config.max_dram_size;
     pool_config.max_hbm_size = config.max_hbm_size;
-    pool_config.data_dir = config.data_dir;
     pool_config.poold = config.poold;
     Status s = backend_->Join(pool_config);
     if (s.IsError()) {
@@ -76,7 +75,7 @@ Status DaemonCore::Init(const DaemonConfig& config)
         return s;
     }
     store_ = std::make_unique<meta::MetaStore>(backend_.get(), config.fsid);
-    s = store_->Init(allocator_.get(), 4);
+    s = store_->Init(allocator_.get());
     if (s.IsError()) {
         return s;
     }

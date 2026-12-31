@@ -10,6 +10,8 @@ namespace jsfs::daemon {
 
 namespace {
 
+constexpr uint64_t kBounceBytes = 2ull * 1024 * 1024;
+
 uint64_t NowNs()
 {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -29,48 +31,22 @@ DataHost::DataHost(meta::MetaStore* store, meta::MetaAllocator* allocator,
       allocator_(allocator),
       extents_(extents),
       backend_(backend),
-      bounce_gva_(),
-      bounce_ptr_(nullptr) {}
+      bounce_(nullptr) {}
 
 Status DataHost::Init()
 {
-    Status s = allocator_->AllocBlock(2ull * 1024 * 1024, &bounce_gva_);
-    if (s.IsError()) {
-        return s;
-    }
-    pool::LocalView view;
-    s = backend_->GvaToLocalPtr(bounce_gva_, &view);
-    if (s.IsError()) {
-        return s;
-    }
-    bounce_ptr_ = view.ptr;
+    bounce_ = std::make_unique<uint8_t[]>(kBounceBytes);
     return Status::Ok();
 }
 
 Status DataHost::ReadRange(Gva from, uint64_t offset, void* out, uint64_t len)
 {
-    pool::LocalView local;
-    if (backend_->GvaToLocalPtr(from + offset, &local).IsOk()) {
-        std::memcpy(out, local.ptr, len);
-        return Status::Ok();
-    }
-    Status s = backend_->Copy(from + offset, bounce_gva_, len, 0);
-    if (s.IsError()) {
-        return s;
-    }
-    std::memcpy(out, bounce_ptr_, len);
-    return Status::Ok();
+    return backend_->ReadRange(from + offset, out, len);
 }
 
 Status DataHost::WriteRange(Gva to, uint64_t offset, const void* in, uint64_t len)
 {
-    pool::LocalView local;
-    if (backend_->GvaToLocalPtr(to + offset, &local).IsOk()) {
-        std::memcpy(local.ptr, in, len);
-        return Status::Ok();
-    }
-    std::memcpy(bounce_ptr_, in, len);
-    return backend_->Copy(bounce_gva_, to + offset, len, 0);
+    return backend_->WriteRange(to + offset, in, len);
 }
 
 Status DataHost::LoadPlanCached(Gva file, std::vector<meta::ExtentModel>* out)

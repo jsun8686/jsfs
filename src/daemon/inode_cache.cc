@@ -40,8 +40,8 @@ InodeCache::InodeCache(meta::MetaStore* store, pool::IPoolBackend* backend,
 
 bool InodeCache::IsLocal(Gva ino) const
 {
-    pool::LocalView view;
-    return backend_->GvaToLocalPtr(ino, &view).IsOk();
+    uint8_t head[256];
+    return backend_->ReadRange(ino, head, sizeof(head)).IsOk();
 }
 
 Status InodeCache::ProbeVersion(Gva ino, uint64_t* version) const

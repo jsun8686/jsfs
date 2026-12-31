@@ -87,14 +87,13 @@ struct Fixture {
             return;
         }
 
-        backend = jsfs::pool::CreatePoolBackend("posix_shm");
+        backend = jsfs::pool::CreatePoolBackend("simu");
         jsfs::pool::PoolConfig config;
         config.fsid = fsid;
         config.world_size = poold->world();
         config.rank_id = poold->rank();
         config.max_dram_size = poold->max_dram();
         config.max_hbm_size = poold->max_hbm();
-        config.data_dir = "/dev/shm";
         config.poold = poold.get();
         if (backend->Join(config).IsError()) {
             return;
@@ -108,7 +107,7 @@ struct Fixture {
             return;
         }
         store = std::make_unique<MetaStore>(backend.get(), fsid);
-        if (store->Init(allocator.get(), 4).IsError()) {
+        if (store->Init(allocator.get()).IsError()) {
             return;
         }
         if (store->CreateBlock(jsfs::meta::kRecordDir, Gva(), 0755, 0, 0, &root).IsError()) {
@@ -153,7 +152,7 @@ struct Fixture {
         std::snprintf(pool_key, sizeof(pool_key), "pool:%016llx",
                       static_cast<unsigned long long>(fsid));
         char pool_value[380];
-        std::snprintf(pool_value, sizeof(pool_value), "/dev/shm|%llx|posix_shm|%s",
+        std::snprintf(pool_value, sizeof(pool_value), "|%llx|simu|%s",
                       static_cast<unsigned long long>(loc.record_a.Value()),
                       poold_addr.c_str());
         if (register_client.Set(pool_key, pool_value).IsError()) {
@@ -203,20 +202,22 @@ struct Fixture {
             if (extent_tree->AddExtent(ino, model).IsError()) {
                 return Gva();
             }
-            jsfs::pool::LocalView view;
-            if (backend->GvaToLocalPtr(info.gva, &view).IsError()) {
+            if (backend->WriteRange(info.gva, std::vector<uint8_t>(model.physical_length).data(),
+                                    model.physical_length)
+                    .IsError()) {
                 return Gva();
             }
-            std::memset(view.ptr, 0, static_cast<size_t>(model.physical_length));
-            std::memcpy(static_cast<uint8_t*>(view.ptr) + offset, data, static_cast<size_t>(len));
+            std::vector<uint8_t> chunk(model.physical_length);
+            std::memcpy(chunk.data() + offset, data, static_cast<size_t>(len));
+            if (backend->WriteRange(info.gva, chunk.data(), model.physical_length).IsError()) {
+                return Gva();
+            }
             if (extent_tree->CommitValid(ino, end, 1).IsError()) {
                 return Gva();
             }
         }
         return ino;
-    }
-
-    bool AppendFile(Gva ino, uint64_t new_end, const void* data, uint64_t len)
+    }    bool AppendFile(Gva ino, uint64_t new_end, const void* data, uint64_t len)
     {
         std::vector<ExtentModel> plan;
         if (extent_tree->LoadPlan(ino, &plan).IsError()) {
@@ -267,12 +268,13 @@ struct Fixture {
             if (write_begin < ext_start || new_end > ext_end) {
                 continue;
             }
-            jsfs::pool::LocalView view;
-            if (backend->GvaToLocalPtr(model.data_gva, &view).IsError()) {
+            std::vector<uint8_t> chunk(static_cast<size_t>(len));
+            std::memcpy(chunk.data(), data, static_cast<size_t>(len));
+            if (backend->WriteRange(model.data_gva + (write_begin - ext_start), chunk.data(),
+                                    len)
+                    .IsError()) {
                 return false;
             }
-            std::memcpy(static_cast<uint8_t*>(view.ptr) + (write_begin - ext_start), data,
-                        static_cast<size_t>(len));
             return extent_tree->CommitValid(ino, new_end, 2).IsOk();
         }
         return false;
@@ -519,10 +521,9 @@ JSFS_TEST(cabi_write_flow)
             continue;
         }
         std::vector<uint8_t> read_back(static_cast<size_t>(model.valid_len));
-        jsfs::pool::LocalView ext_view;
-        if (session->backend()->GvaToLocalPtr(model.data_gva + model.valid_off, &ext_view)
+        if (session->backend()
+                ->ReadRange(model.data_gva + model.valid_off, read_back.data(), model.valid_len)
                 .IsOk()) {
-            std::memcpy(read_back.data(), ext_view.ptr, read_back.size());
             if (std::memcmp(read_back.data(), pattern.data(),
                             static_cast<size_t>(std::min<uint64_t>(kWrite, model.valid_len))) ==
                 0) {

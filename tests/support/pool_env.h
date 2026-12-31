@@ -49,8 +49,7 @@ public:
         return clients_.back().get();
     }
 
-    jsfs::pool::PoolConfig Config(uint64_t fsid, jsfs::pool::PooldClient* client,
-                                  const std::string& data_dir = "/dev/shm")
+    jsfs::pool::PoolConfig Config(uint64_t fsid, jsfs::pool::PooldClient* client)
     {
         jsfs::pool::PoolConfig config;
         config.fsid = fsid;
@@ -58,7 +57,6 @@ public:
         config.rank_id = client->rank();
         config.max_dram_size = client->max_dram();
         config.max_hbm_size = client->max_hbm();
-        config.data_dir = data_dir;
         config.poold = client;
         return config;
     }

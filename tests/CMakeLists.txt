@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-foreach(name gva layout_codec pool_shm layout superblock meta_access dir_tree extent_tree allocator repair)
+foreach(name gva layout_codec simu_pool layout superblock meta_access dir_tree extent_tree allocator repair)
   add_executable(test_${name} unit/test_${name}.cc)
   target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
   target_link_libraries(test_${name} PRIVATE jsfs_common jsfs_pool jsfs_meta)

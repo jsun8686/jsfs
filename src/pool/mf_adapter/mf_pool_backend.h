@@ -61,9 +61,8 @@ public:
 
     Status Join(const PoolConfig& config) override;
     Status Allocate(uint64_t size_2m_aligned, Media media, GvaInfo* out) override;
-    Status GvaToLocalPtr(Gva gva, LocalView* out) override;
-    Status Copy(Gva src, Gva dst, uint64_t size, uint32_t flags) override;
-    Status BatchCopy(const HostBatchDesc& batch) override;
+    Status ReadRange(Gva gva, void* local, uint64_t size) override;
+    Status WriteRange(Gva gva, const void* local, uint64_t size) override;
     Status DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream) override;
     Status RegisterBuffer(void* ptr, uint64_t size, AddrType type) override;
     Status UnregisterBuffer(void* ptr) override;

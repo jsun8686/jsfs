@@ -15,7 +15,7 @@ namespace {
 
 constexpr uint32_t kPoolLeaseTtlMs = 30000;
 
-bool ParseRecord(const std::string& record, std::string* data_dir, uint64_t* super_a,
+bool ParseRecord(const std::string& record, uint64_t* super_a,
                  std::string* backend, std::string* poold_host, uint16_t* poold_port)
 {
     size_t pos = 0;
@@ -29,10 +29,9 @@ bool ParseRecord(const std::string& record, std::string* data_dir, uint64_t* sup
         fields.push_back(record.substr(pos, sep - pos));
         pos = sep + 1;
     }
-    if (fields.size() < 4 || fields[0].empty() || fields[3].empty()) {
+    if (fields.size() < 4 || fields[3].empty()) {
         return false;
     }
-    *data_dir = fields[0];
     *super_a = std::strtoull(fields[1].c_str(), nullptr, 16);
     *backend = fields[2];
     const std::string& poold = fields[3];
@@ -113,7 +112,6 @@ Status Session::Init(const SessionConfig& config)
     pool_config.rank_id = poold_->rank();
     pool_config.max_dram_size = poold_->max_dram();
     pool_config.max_hbm_size = poold_->max_hbm();
-    pool_config.data_dir = data_dir_;
     pool_config.poold = poold_.get();
     s = backend_->Join(pool_config);
     if (s.IsError()) {
@@ -126,7 +124,7 @@ Status Session::Init(const SessionConfig& config)
         return s;
     }
     store_ = std::make_unique<meta::MetaStore>(backend_.get(), config_.fsid);
-    s = store_->Init(allocator_.get(), 2);
+    s = store_->Init(allocator_.get());
     if (s.IsError()) {
         return s;
     }
@@ -157,7 +155,7 @@ Status Session::BindControlStore()
         control_store_.reset();
         return Status::Error(Code::Enoent, "pool record missing in control store");
     }
-    if (!ParseRecord(record, &data_dir_, &super_record_a_, &backend_name_, &poold_host_,
+    if (!ParseRecord(record, &super_record_a_, &backend_name_, &poold_host_,
                      &poold_port_)) {
         control_store_->Close();
         control_store_.reset();
@@ -214,10 +212,6 @@ Gva Session::root_gva() const
     return root_gva_;
 }
 
-const std::string& Session::data_dir() const
-{
-    return data_dir_;
-}
 
 StreamMgr* Session::streams()
 {

@@ -109,17 +109,15 @@ public:
         if (s.IsError()) {
             return s;
         }
-        jsfs::pool::LocalView src_view;
-        jsfs::pool::LocalView dst_view;
-        s = backend->GvaToLocalPtr(src.gva, &src_view);
-        if (s.IsError()) {
-            return s;
+        std::vector<uint8_t> pattern(static_cast<size_t>(total), 0x5A);
+        const uint64_t kChunk = 4ull * 1024 * 1024;
+        for (uint64_t off = 0; off < total; off += kChunk) {
+            const uint64_t n = std::min(kChunk, total - off);
+            s = backend->WriteRange(src.gva + off, pattern.data() + off, n);
+            if (s.IsError()) {
+                return s;
+            }
         }
-        s = backend->GvaToLocalPtr(dst.gva, &dst_view);
-        if (s.IsError()) {
-            return s;
-        }
-        std::memset(src_view.ptr, 0x5A, total);
 
         std::vector<uint64_t> sources(segments, 0);
         std::vector<uint64_t> destinations(segments, 0);

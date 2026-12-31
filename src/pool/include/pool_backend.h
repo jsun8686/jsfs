@@ -24,18 +24,12 @@ struct GvaInfo {
     uint64_t size = 0;
 };
 
-struct LocalView {
-    void* ptr = nullptr;
-    uint32_t rank = 0;
-};
-
 struct PoolConfig {
     uint64_t fsid = 0;
     uint32_t world_size = 1;
     uint32_t rank_id = 0;
     uint64_t max_dram_size = 0;
     uint64_t max_hbm_size = 0;
-    std::string data_dir;
     std::string store_url;
     PooldClient* poold = nullptr;
 };
@@ -49,23 +43,14 @@ struct DeviceBatchDesc {
     uint32_t dst_type = static_cast<uint32_t>(AddrType::kGva);
 };
 
-struct HostBatchDesc {
-    const uint64_t* src = nullptr;
-    const uint64_t* dst = nullptr;
-    const uint64_t* sizes = nullptr;
-    uint32_t count = 0;
-    uint32_t flags = 0;
-};
-
 class IPoolBackend {
 public:
     virtual ~IPoolBackend() = default;
 
     virtual Status Join(const PoolConfig& config) = 0;
     virtual Status Allocate(uint64_t size_2m_aligned, Media media, GvaInfo* out) = 0;
-    virtual Status GvaToLocalPtr(Gva gva, LocalView* out) = 0;
-    virtual Status Copy(Gva src, Gva dst, uint64_t size, uint32_t flags) = 0;
-    virtual Status BatchCopy(const HostBatchDesc& batch) = 0;
+    virtual Status ReadRange(Gva gva, void* local, uint64_t size) = 0;
+    virtual Status WriteRange(Gva gva, const void* local, uint64_t size) = 0;
     virtual Status DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream) = 0;
     virtual Status RegisterBuffer(void* ptr, uint64_t size, AddrType type) = 0;
     virtual Status UnregisterBuffer(void* ptr) = 0;

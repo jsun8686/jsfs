@@ -48,17 +48,7 @@ else
     echo "daemon: none running"
 fi
 
-shopt -s nullglob
-POOLS=("${DATA_DIR}"/jsfs_shm_*)
-if [ ${#POOLS[@]} -eq 0 ]; then
-    echo "pool: none found in ${DATA_DIR}"
-else
-    for POOL in "${POOLS[@]}"; do
-        BASE=$(basename "${POOL}")
-        FSDI=$(echo "${BASE}" | sed 's/jsfs_shm_//')
-        echo "pool: fsid=0x${FSDI} file=${POOL} size=$(stat -c %s "${POOL}")"
-    done
-fi
+echo "pool: resources are far-managed by jsfs_poold (no local pool files)"
 
 if [ "${PURGE}" -eq 1 ]; then
     for POOL in "${POOLS[@]}"; do

@@ -29,7 +29,6 @@ struct DaemonConfig {
     uint64_t max_dram_size = 0;
     uint64_t max_hbm_size = 0;
     std::string backend_name;
-    std::string data_dir;
     uint64_t super_record_a = 0;
     pool::PooldClient* poold = nullptr;
     uint64_t ttl_ms = 1000;

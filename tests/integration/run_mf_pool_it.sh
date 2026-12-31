@@ -4,8 +4,8 @@ set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 BIN_DIR=${JSFS_BIN_DIR:-""}
 if [ -z "${BIN_DIR}" ]; then
-    if [ -x "${SCRIPT_DIR}/../../build/tools/mf_rank_probe" ]; then
-        BIN_DIR="${SCRIPT_DIR}/../../build"
+    if [ -x "${SCRIPT_DIR}/../build/tools/mf_rank_probe" ]; then
+        BIN_DIR="${SCRIPT_DIR}/../build"
     else
         BIN_DIR="${SCRIPT_DIR}/../../../output"
     fi

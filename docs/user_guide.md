@@ -23,7 +23,7 @@ JSFS 是面向昇腾 NPU 集群的共享内存文件系统：以 GVA（全局虚
 
 | 项 | 要求 |
 | --- | --- |
-| 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型）；x86_64 Linux 可做功能验证（posix_shm 后端） |
+| 硬件 | 昇腾服务器/超节点（A2/A3/A5 等支持 Device RDMA / Device UB 的机型）；x86_64 Linux 可做功能验证（simu 后端） |
 | 操作系统 | Linux，glibc ≥ 2.28（aarch64 优先） |
 | CANN | 仅真机数据面（mf 后端）需要，≥ 9.2.1（含 asccomm 头） |
 | FUSE | libfuse3（lowlevel，构建需 fuse3 pkg-config / libfuse3-dev），/dev/fuse 可读写 |
@@ -80,7 +80,7 @@ ctest --test-dir build --output-on-failure
 | JSFS_BUILD_TESTS | ON | 构建测试 |
 | SOC_VERSION | ascend950pr_9599 | AscendC kernel fatbin 目标芯片型号（`-D SOC_VERSION=` 可覆盖；板型经 `npu-smi info -t board -i <id>` 确认） |
 
-无卡环境（含 WSL）默认以 posix_shm 后端完成全部功能链路验证；真机加 `-DJSFS_WITH_MF=ON` 激活设备数据面。
+无卡环境（含 WSL）默认以 simu 后端（FAR 化 + TCP 通道）完成全部功能链路验证；真机加 `-DJSFS_WITH_MF=ON` 激活设备数据面。
 
 ## 4. 集群部署
 
@@ -110,7 +110,7 @@ JSFS_FSID=0x1234ABCD JSFS_WORLD=4 JSFS_DRAM=536870912 JSFS_HBM=268435456 \
 
 ```bash
 jsfs_mkfs --fsid 0x1234ABCD --world 4 --dram 536870912 --hbm 268435456 \
-    --dir /dev/shm --backend posix_shm --store 127.0.0.1:7788 --poold 127.0.0.1:7789
+    --backend simu --store 127.0.0.1:7788 --poold 127.0.0.1:7789
 ```
 
 | 参数 | 必填 | 说明 |
@@ -120,8 +120,7 @@ jsfs_mkfs --fsid 0x1234ABCD --world 4 --dram 536870912 --hbm 268435456 \
 | --poold | 是 | poold 地址 host:port |
 | --world | 否 | rank 数（默认 1） |
 | --dram / --hbm | 否 | 每 rank host/device 带容量（字节，2MiB 对齐） |
-| --dir | 否 | 池文件目录（默认 /dev/shm） |
-| --backend | 否 | posix_shm（默认）或 mf |
+| --backend | 否 | simu（默认）或 mf |
 
 ### 4.3 挂载与卸载
 
@@ -227,18 +226,15 @@ jsfs.uninit()
 | JSFS_MF_FATBIN | 是 | — | AIV kernel fatbin 路径 |
 | JSFS_RT_LIB | 否 | libascendcl.so | libascendcl 路径 |
 | JSFS_HCOMM_LIB | 否 | libhcomm.so | libhcomm 路径 |
-| JSFS_EID_CONF | 否 | — | EID 配置文件（见 6.2） |
+| JSFS_EID_CONF | 否 | /etc/hccl_rootinfo.json | rootinfo 路径覆盖（按 device_id 取本进程 EID） |
 | JSFS_MF_BLOCKDIM | 否 | 8 | kernel block 维度 |
 | JSFS_MF_LINK_TIMEOUT_MS | 否 | 60000 | 通道建链超时 |
 
-posix_shm 后端（功能验证）无需以上任何变量。
+simu 后端（功能验证）无需以上任何变量。
 
-### 6.2 EID 配置文件
+### 6.2 EID 来源
 
-两种格式任选：
-
-- **平文本**：每行 32 个 hex 字符，按 rank 顺序每行对应一个 rank；
-- **hccl_rootinfo.json**：按 rank_list 次序取每个 device 块内首个 addr_type=EID 的 addr。
+唯一来源为 /etc/hccl_rootinfo.json（或 JSFS_EID_CONF 覆盖路径）：按 JSFS_DEVICE_ID 匹配 device 条目取本进程 EID；join poold 时完成链路身份交换，文件系统侧无感。
 
 ## 7. 性能测量
 
@@ -299,6 +295,6 @@ jsfs_bench ... --csv result.csv
 └── set_env.sh
 ```
 
-### 10.3 池文件
+### 10.3 池资源
 
-posix_shm 后端：`<data_dir>/jsfs_shm_<fsid>`（共享内存文件）；mf 后端：`<data_dir>/jsfs_pool_<fsid>`（元数据与状态页）。清理由 `teardown.sh --purge` 完成，勿手工删除运行中的池文件。
+FAR 模型下池资源（host 段 + HBM）集中由 jsfs_poold 进程供给，客户端不维护本地池文件；simu 后端数据经 poold TCP 通道承载，mf 后端数据经设备通道直达 FAR。池生命周期随 poold 进程（`teardown.sh --purge` 停服务并释放）。

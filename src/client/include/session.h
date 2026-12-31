@@ -44,7 +44,6 @@ public:
     meta::ExtentTree* extent_tree() const;
     uint64_t fsid() const;
     Gva root_gva() const;
-    const std::string& data_dir() const;
     StreamMgr* streams();
 
     control::StoreClient* control_store() const;
@@ -57,7 +56,6 @@ private:
 
     SessionConfig config_;
     std::string backend_name_;
-    std::string data_dir_;
     uint64_t super_record_a_ = 0;
     std::string poold_host_;
     uint16_t poold_port_ = 0;

@@ -30,6 +30,9 @@ constexpr uint16_t kOpPoolRenew = 0x0203;
 constexpr uint16_t kOpPoolLeave = 0x0204;
 constexpr uint16_t kOpPoolAlloc = 0x0205;
 constexpr uint16_t kOpPoolInfo = 0x0206;
+constexpr uint16_t kOpPoolRead = 0x0207;
+constexpr uint16_t kOpPoolWrite = 0x0208;
+constexpr uint16_t kOpPoolLink = 0x0209;
 
 constexpr uint32_t kProtoOk = 0;
 constexpr uint32_t kProtoMismatch = 1;
@@ -74,6 +77,11 @@ struct Writer {
     {
         U32(static_cast<uint32_t>(value.size()));
         buf.insert(buf.end(), value.begin(), value.end());
+    }
+
+    void Buf(const uint8_t* data, size_t count)
+    {
+        buf.insert(buf.end(), data, data + count);
     }
 };
 
