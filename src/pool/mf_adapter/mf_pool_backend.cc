@@ -180,6 +180,12 @@ Status MfPoolBackend::Join(const PoolConfig& config)
     if (config.poold == nullptr) {
         return Status::Error(Code::Enodev, "poold required for mf backend");
     }
+    if (config.world_size != config.poold->world() ||
+        config.rank_id != config.poold->rank() ||
+        config.max_dram_size != config.poold->max_dram() ||
+        config.max_hbm_size != config.poold->max_hbm()) {
+        return Status::Error(Code::Einval, "pool parameters mismatch poold session");
+    }
 
     impl_->device_id = static_cast<uint32_t>(std::strtoul(device_id, nullptr, 0));
     const std::string rootinfo = DefaultRootInfoPath();
@@ -267,9 +273,11 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
     }
 
     std::lock_guard<std::mutex> guard(impl_->mutex);
-    if (impl_->inflight + batch.batch_size > kEngineOutstandingLimit) {
+    if (impl_->inflight != 0 &&
+        impl_->inflight + batch.batch_size > kEngineOutstandingLimit) {
         return Status::Error(Code::Eagain, "outstanding limit exceeded");
     }
+    impl_->counters.validations += 1;
 
     std::vector<RoundSegment> segments;
     segments.reserve(batch.batch_size);
@@ -310,7 +318,6 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
         }
         segments.push_back(seg);
     }
-    impl_->counters.validations += 1;
 
     const uint32_t rounds =
         (batch.batch_size + kEngineRoundSize - 1) / kEngineRoundSize;
@@ -334,8 +341,10 @@ Status MfPoolBackend::DeviceBatchCopy(const DeviceBatchDesc& batch, void* stream
         }
         impl_->counters.rounds_executed += 1;
         if (s.IsError()) {
-            ticket.segs_done = done;
-            ticket.segs_failed = ticket.segs_total - done;
+            const uint32_t segs_done_in_round =
+                failed_index == kEngineInvalidSeg ? 0 : failed_index;
+            ticket.segs_done = done + segs_done_in_round;
+            ticket.segs_failed = ticket.segs_total - ticket.segs_done;
             ticket.error_code = static_cast<uint32_t>(s.code());
             ticket.error_seg = failed_index == kEngineInvalidSeg
                                    ? kEngineInvalidSeg
@@ -394,6 +403,8 @@ Status MfPoolBackend::Wait()
     if (!impl_->joined) {
         return Status::Error(Code::Einval, "not joined");
     }
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    impl_->inflight = 0;
     return Status::Ok();
 }
 

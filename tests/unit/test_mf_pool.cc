@@ -22,6 +22,7 @@ using jsfs::Gva;
 using jsfs::Status;
 using jsfs::pool::BatchTicket;
 using jsfs::pool::DeviceBatchDesc;
+using jsfs::pool::AddrType;
 using jsfs::pool::EngineCounters;
 using jsfs::pool::GvaInfo;
 using jsfs::pool::IRoundExecutor;
@@ -120,6 +121,7 @@ private:
 
 class FailSegExecutor final : public IRoundExecutor {
 public:
+    PooldClient* poold = nullptr;
     uint32_t fail_seg = 0;
     uint64_t calls = 0;
 
@@ -128,13 +130,46 @@ public:
     {
         calls += 1;
         for (uint32_t i = 0; i < count; ++i) {
-            if (segments[i].seg_index == fail_seg) {
+            const RoundSegment& seg = segments[i];
+            if (seg.seg_index == fail_seg) {
                 *failed_index = i;
-                continue;
+                return Status::Error(Code::Eio, "injected failure");
             }
-            std::memcpy(segments[i].dst, segments[i].src, static_cast<size_t>(segments[i].size));
+            const Status s = CopySeg(seg);
+            if (s.IsError()) {
+                *failed_index = i;
+                return s;
+            }
         }
         return Status::Error(Code::Eio, "injected failure");
+    }
+
+private:
+    Status CopySeg(const RoundSegment& seg)
+    {
+        std::vector<uint8_t> staging;
+        if (seg.is_zero) {
+            staging.assign(static_cast<size_t>(seg.size), 0);
+            return poold->WriteRange(Gva::From(seg.dst_gva), staging.data(), seg.size);
+        }
+        const bool src_gva = seg.src_type == static_cast<uint32_t>(AddrType::kGva);
+        const bool dst_gva = seg.dst_type == static_cast<uint32_t>(AddrType::kGva);
+        if (!src_gva && !dst_gva) {
+            std::memcpy(seg.dst, seg.src, static_cast<size_t>(seg.size));
+            return Status::Ok();
+        }
+        if (!src_gva) {
+            return poold->WriteRange(Gva::From(seg.dst_gva), seg.src, seg.size);
+        }
+        if (!dst_gva) {
+            return poold->ReadRange(Gva::From(seg.src_gva), seg.dst, seg.size);
+        }
+        staging.resize(static_cast<size_t>(seg.size));
+        Status s = poold->ReadRange(Gva::From(seg.src_gva), staging.data(), seg.size);
+        if (s.IsError()) {
+            return s;
+        }
+        return poold->WriteRange(Gva::From(seg.dst_gva), staging.data(), seg.size);
     }
 };
 
@@ -611,6 +646,7 @@ JSFS_TEST(mf_executor_partial_failure)
 
     auto* mf = static_cast<MfPoolBackend*>(backend.get());
     auto executor = std::make_shared<FailSegExecutor>();
+    executor->poold = poold0;
     executor->fail_seg = 5;
     mf->SetRoundExecutorForTest(executor);
 
@@ -628,8 +664,8 @@ JSFS_TEST(mf_executor_partial_failure)
     BatchTicket ticket;
     JSFS_CHECK(mf->QueryLastTicket(&ticket).IsOk());
     JSFS_CHECK_EQ(ticket.segs_total, kSegs);
-    JSFS_CHECK_EQ(ticket.segs_done, kSegs - 1);
-    JSFS_CHECK_EQ(ticket.segs_failed, 1u);
+    JSFS_CHECK_EQ(ticket.segs_done, 5u);
+    JSFS_CHECK_EQ(ticket.segs_failed, kSegs - 5);
     JSFS_CHECK_EQ(ticket.error_code, static_cast<uint32_t>(Code::Eio));
     JSFS_CHECK_EQ(ticket.error_seg, 5u);
     JSFS_CHECK(ticket.complete_ns != 0);
@@ -637,17 +673,14 @@ JSFS_TEST(mf_executor_partial_failure)
     std::vector<uint8_t> dest(pattern.size(), 0);
     JSFS_CHECK(backend->ReadRange(DGva(0, 0), dest.data(), dest.size()).IsOk());
     bool hole_zero = true;
-    for (uint32_t i = 5 * kSegSize; i < 6 * kSegSize; ++i) {
+    for (uint32_t i = 5 * kSegSize; i < pattern.size(); ++i) {
         if (dest[i] != 0) {
             hole_zero = false;
         }
     }
     JSFS_CHECK(hole_zero);
     bool others_equal = true;
-    for (uint32_t seg = 0; seg < kSegs; ++seg) {
-        if (seg == 5) {
-            continue;
-        }
+    for (uint32_t seg = 0; seg < 5; ++seg) {
         for (uint32_t i = 0; i < kSegSize; ++i) {
             if (dest[seg * kSegSize + i] != pattern[seg * kSegSize + i]) {
                 others_equal = false;
@@ -771,6 +804,16 @@ int main(int argc, char** argv)
     if (fatbin == nullptr || fatbin[0] == '\0' || device_id == nullptr ||
         device_id[0] == '\0') {
         std::printf("SKIP test_mf_pool requires JSFS_MF_FATBIN and JSFS_DEVICE_ID\n");
+        return 77;
+    }
+    bool digits = true;
+    for (const char* p = device_id; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            digits = false;
+        }
+    }
+    if (!digits || ::access(fatbin, F_OK) != 0) {
+        std::printf("SKIP test_mf_pool requires existing fatbin and numeric device id\n");
         return 77;
     }
     return ::jsfs_test::RunAll(argc, argv);
