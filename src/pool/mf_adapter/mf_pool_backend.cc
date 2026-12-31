@@ -2,6 +2,8 @@
 
 #include "poold_client.h"
 
+#include "log.h"
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -9,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -312,6 +315,7 @@ Status MfPoolBackend::Join(const PoolConfig& config)
 
     impl_->fd = ::open(impl_->path.c_str(), O_RDWR | O_CREAT, 0666);
     if (impl_->fd < 0) {
+        JSFS_LOG_ERROR("mf", "join failed: open %s errno=%d", impl_->path.c_str(), errno);
         return Status::Error(Code::Eio, "open pool file failed: " + impl_->path);
     }
 
@@ -327,12 +331,15 @@ Status MfPoolBackend::Join(const PoolConfig& config)
     if (::fstat(impl_->fd, &file_stat) != 0) {
         ::close(impl_->fd);
         impl_->fd = -1;
+        JSFS_LOG_ERROR("mf", "join failed: fstat %s errno=%d", impl_->path.c_str(), errno);
         return Status::Error(Code::Eio, "fstat pool file failed");
     }
     if (static_cast<uint64_t>(file_stat.st_size) < impl_->map_size) {
         if (::ftruncate(impl_->fd, static_cast<off_t>(impl_->map_size)) != 0) {
             ::close(impl_->fd);
             impl_->fd = -1;
+            JSFS_LOG_ERROR("mf", "join failed: ftruncate %s size=%llu errno=%d", impl_->path.c_str(),
+                           static_cast<unsigned long long>(impl_->map_size), errno);
             return Status::Error(Code::Eio, "ftruncate pool file failed");
         }
     }
@@ -341,6 +348,8 @@ Status MfPoolBackend::Join(const PoolConfig& config)
     if (map == MAP_FAILED) {
         ::close(impl_->fd);
         impl_->fd = -1;
+        JSFS_LOG_ERROR("mf", "join failed: mmap %s size=%llu errno=%d", impl_->path.c_str(),
+                       static_cast<unsigned long long>(impl_->map_size), errno);
         return Status::Error(Code::Eio, "mmap pool file failed");
     }
     impl_->map = map;
@@ -379,6 +388,15 @@ Status MfPoolBackend::Join(const PoolConfig& config)
             impl_->map_size = 0;
             ::close(impl_->fd);
             impl_->fd = -1;
+            JSFS_LOG_ERROR("mf",
+                           "join failed: param mismatch file=(version=%u fsid=%llx world=%u dram=%llu hbm=%llu) "
+                           "request=(fsid=%llx world=%u dram=%llu hbm=%llu)",
+                           version, static_cast<unsigned long long>(fsid), world,
+                           static_cast<unsigned long long>(dram),
+                           static_cast<unsigned long long>(hbm),
+                           static_cast<unsigned long long>(impl_->fsid), impl_->world,
+                           static_cast<unsigned long long>(impl_->max_dram),
+                           static_cast<unsigned long long>(impl_->max_hbm));
             return Status::Error(Code::Einval, "pool param mismatch with existing file");
         }
     }
@@ -399,6 +417,7 @@ Status MfPoolBackend::Join(const PoolConfig& config)
             impl_->map_size = 0;
             ::close(impl_->fd);
             impl_->fd = -1;
+            JSFS_LOG_ERROR("mf", "join failed: JSFS_DEVICE_ID required");
             return Status::Error(Code::Einval, "JSFS_DEVICE_ID required");
         }
         wheel_config.device_id = static_cast<int32_t>(std::strtol(device_id, nullptr, 0));
@@ -429,6 +448,7 @@ Status MfPoolBackend::Join(const PoolConfig& config)
             impl_->map_size = 0;
             ::close(impl_->fd);
             impl_->fd = -1;
+            JSFS_LOG_ERROR("mf", "join failed: JSFS_MF_FATBIN required");
             return Status::Error(Code::Einval, "JSFS_MF_FATBIN required");
         }
         impl_->wheel = std::make_unique<DeviceWheel>();
@@ -441,6 +461,7 @@ Status MfPoolBackend::Join(const PoolConfig& config)
             impl_->map_size = 0;
             ::close(impl_->fd);
             impl_->fd = -1;
+            JSFS_LOG_ERROR("mf", "join failed: device wheel init: %s", s.message().c_str());
             return Status::Error(Code::Enodev, "device wheel init failed: " + s.message());
         }
         const uint64_t own_slot_offset =
@@ -457,6 +478,7 @@ Status MfPoolBackend::Join(const PoolConfig& config)
             impl_->map_size = 0;
             ::close(impl_->fd);
             impl_->fd = -1;
+            JSFS_LOG_ERROR("mf", "join failed: device wheel attach: %s", s.message().c_str());
             return Status::Error(Code::Enodev, "device wheel attach failed: " + s.message());
         }
         impl_->executor = std::shared_ptr<IRoundExecutor>(impl_->wheel.get(), [](DeviceWheel*) {});

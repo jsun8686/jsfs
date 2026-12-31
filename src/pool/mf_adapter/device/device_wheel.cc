@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "eid_conf.h"
+#include "log.h"
 
 #if JSFS_MF_CANN
 #include "asccomm/asccomm_host.h"
@@ -171,30 +172,36 @@ Status DeviceWheel::Init(const WheelHostConfig& config)
 
     Status s = RuntimeLibs::Load(config.rt_lib, config.hcomm_lib, &impl_->libs);
     if (s.IsError()) {
+        JSFS_LOG_ERROR("wheel", "init failed: load runtime libs: %s", s.message().c_str());
         return s;
     }
     if (impl_->libs.rt().aclrt_set_device(config.device_id) != 0) {
+        JSFS_LOG_ERROR("wheel", "init failed: aclrtSetDevice(%d)", config.device_id);
         impl_->libs.Close();
         return Status::Error(Code::Enodev, "aclrtSetDevice failed");
     }
     if (impl_->libs.rt().aclrt_malloc(&impl_->overflow_buf, 8, 0) != 0 ||
         impl_->overflow_buf == nullptr) {
+        JSFS_LOG_ERROR("wheel", "init failed: aclrtMalloc overflow buffer");
         impl_->libs.Close();
         return Status::Error(Code::Enodev, "overflow buffer alloc failed");
     }
     if (impl_->libs.rt().aclrt_memset(impl_->overflow_buf, 8, 0, 8) != 0) {
+        JSFS_LOG_ERROR("wheel", "init failed: aclrtMemset overflow buffer");
         impl_->libs.Close();
         return Status::Error(Code::Enodev, "overflow buffer memset failed");
     }
     if (impl_->libs.rt().aclrt_binary_load_from_file(config.fatbin.c_str(), nullptr,
                                                      &impl_->binary) != 0 ||
         impl_->binary == nullptr) {
+        JSFS_LOG_ERROR("wheel", "init failed: aclrtBinaryLoadFromFile %s", config.fatbin.c_str());
         impl_->libs.Close();
         return Status::Error(Code::Enodev, "fatbin load failed: " + config.fatbin);
     }
     if (impl_->libs.rt().aclrt_binary_get_function(impl_->binary, "mf_batch_copy",
                                                    &impl_->kernel_fn) != 0 ||
         impl_->kernel_fn == nullptr) {
+        JSFS_LOG_ERROR("wheel", "init failed: aclrtBinaryGetFunction mf_batch_copy");
         impl_->libs.Close();
         return Status::Error(Code::Enodev, "kernel function not found: mf_batch_copy");
     }
@@ -202,11 +209,13 @@ Status DeviceWheel::Init(const WheelHostConfig& config)
     std::vector<std::vector<uint8_t>> eids;
     s = impl_->LoadEids(&eids);
     if (s.IsError()) {
+        JSFS_LOG_ERROR("wheel", "init failed: load eids: %s", s.message().c_str());
         Shutdown();
         return s;
     }
     s = impl_->CreateEndpoint(eids);
     if (s.IsError()) {
+        JSFS_LOG_ERROR("wheel", "init failed: create endpoint: %s", s.message().c_str());
         Shutdown();
         return s;
     }
@@ -230,6 +239,8 @@ Status DeviceWheel::Impl::CreateEndpoint(const std::vector<std::vector<uint8_t>>
     desc.loc.device.dev_phy_id = static_cast<uint32_t>(config.device_id);
 
     if (libs.hcomm().endpoint_create(&desc, &endpoint) != 0 || endpoint == nullptr) {
+        JSFS_LOG_ERROR("wheel", "init failed: HcommEndpointCreate rank=%u device=%d",
+                       config.rank, config.device_id);
         return Status::Error(Code::Enodev, "HcommEndpointCreate failed");
     }
     peers.resize(config.world);
@@ -270,6 +281,8 @@ Status DeviceWheel::AttachPool(void* map, uint64_t own_slot_file_offset, uint64_
     if (impl_->libs.hcomm().mem_reg(impl_->endpoint, "jsfs_pool_slot", &slot,
                                     &impl_->own_mem_handle) != 0 ||
         impl_->own_mem_handle == nullptr) {
+        JSFS_LOG_ERROR("wheel", "attach failed: HcommMemReg slot size=%llu",
+                       static_cast<unsigned long long>(slot_size));
         return Status::Error(Code::Enodev, "HcommMemReg slot failed");
     }
 
@@ -382,6 +395,7 @@ Status DeviceWheel::Impl::CreateChannels()
     asc::multi_channel_handle entity = 0;
     const int32_t ret = asc::make_multi_channel_handle(endpoint, descs.data(), count, &entity);
     if (ret != 0 || entity == 0) {
+        JSFS_LOG_ERROR("wheel", "make_multi_channel_handle failed ret=%d count=%u", ret, count);
         return Status::Error(Code::Enodev, "make_multi_channel_handle failed ret=" +
                                                std::to_string(ret));
     }
